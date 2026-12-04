@@ -118,9 +118,13 @@ DescTabla leer_cabecera(const std::string& fichero) {
     if (off.size() != 2 || off[0].ent() < 0 || off[1].ent() < off[0].ent()) throw std::runtime_error("data_offsets no válidos: " + k);
     if (static_cast<uint64_t>(off[1].ent()) > datos) throw std::runtime_error("datos fuera del fichero (¿truncado?): " + k);
     if (numero >= 0) {
-      if (o.at("dtype").cad() != "F8_E4M3" || forma.size() != 2) throw std::runtime_error("trozo con formato inesperado: " + k);
+      // FP8 e4m3 (Flash-Next, with a global bf16 scale) or BF16 (Qwen4 checkpoints, no scale); the server only copies bytes
+      const std::string& tipo = o.at("dtype").cad();
+      if ((tipo != "F8_E4M3" && tipo != "BF16") || forma.size() != 2) throw std::runtime_error("trozo con formato inesperado: " + k);
+      if (!d.tipo.empty() && d.tipo != tipo) throw std::runtime_error("trozos con tipos distintos: " + k);
+      d.tipo = tipo;
       if (forma[0].ent() <= 0 || forma[1].ent() <= 0 || forma[1].ent() > (1 << 20)) throw std::runtime_error("forma no válida: " + k);
-      uint32_t bf = static_cast<uint32_t>(forma[1].ent());
+      uint32_t bf = static_cast<uint32_t>(forma[1].ent()) * (tipo == "BF16" ? 2u : 1u);
       if (d.bytes_fila && d.bytes_fila != bf) throw std::runtime_error("trozos con anchos distintos");
       d.bytes_fila = bf;
       uint64_t filas = static_cast<uint64_t>(forma[0].ent());
@@ -137,8 +141,15 @@ DescTabla leer_cabecera(const std::string& fichero) {
   } catch (const std::bad_variant_access&) {
     throw std::runtime_error("tensor " + k + " mal descrito en la cabecera");
   }
-  if (d.trozos.empty() || !hay_escala) { throw std::runtime_error("el fichero no parece una tabla PLE (faltan trozos o escala)"); }
-  if (::pread(fd, &d.escala_bf16, 2, static_cast<off_t>(escala_desp)) != 2) { throw std::runtime_error("no se puede leer la escala"); }
+  // an FP8 table needs its scale; a BF16 table has none (reported as 1.0)
+  if (d.trozos.empty() || (d.tipo == "F8_E4M3" && !hay_escala)) {
+    throw std::runtime_error("el fichero no parece una tabla PLE (faltan trozos o escala)");
+  }
+  if (!hay_escala) {
+    d.escala_bf16 = 0x3f80;
+  } else if (::pread(fd, &d.escala_bf16, 2, static_cast<off_t>(escala_desp)) != 2) {
+    throw std::runtime_error("no se puede leer la escala");
+  }
   std::ranges::sort(d.trozos, {}, &Trozo::numero);
   d.filas_por_trozo = d.trozos.front().filas;
   for (size_t i = 0; i < d.trozos.size(); ++i) {

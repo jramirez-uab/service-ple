@@ -87,8 +87,8 @@ def patch():
     try:
         import vllm
         # sin _direccion(): al registrar el plugin vLLM aún no tiene su configuración y se guardaría una dirección vacía
-        if not str(getattr(vllm, "__version__", "")).startswith("0.31"):
-            log.warning("service-ple: probado solo con vLLM 0.31 (esta es %s); toca partes internas que pueden haber cambiado",
+        if not str(getattr(vllm, "__version__", "")).startswith(("0.31", "0.35")):
+            log.warning("service-ple: probado con vLLM 0.31 y 0.35 (esta es %s); toca partes internas que pueden haber cambiado",
                         getattr(vllm, "__version__", "?"))
     except Exception:
         pass
@@ -117,7 +117,9 @@ def patch():
         dim = self.embedding_dim
         bf = _ESTADO["bytes_fila"]  # bytes that the library writes per row (checked = dim × element size in allocate_embedding_weight)
         if output is None:
-            output = torch.empty((*input_ids.shape, dim), dtype=self.weight.dtype, device=input_ids.device)
+            metodo = getattr(self, "embedding_method", None)  # vLLM 0.35 looks rows up in the method's dtype
+            dtype = metodo.lookup_dtype(self) if hasattr(metodo, "lookup_dtype") else self.weight.dtype
+            output = torch.empty((*input_ids.shape, dim), dtype=dtype, device=input_ids.device)
         n = input_ids.numel()
         if n == 0:
             return output
@@ -148,6 +150,15 @@ def patch():
             raise RuntimeError(f"service-ple: {err.value.decode(errors='replace')}")
         output.view(torch.uint8).reshape(-1)[: n * bf].copy_(filas_h[: n * bf], non_blocking=True)
         return output
+
+    # Qwen4 checkpoints keep the table shards inside the model files (no separate ple-fp8.safetensors to drop): in remote mode
+    # the rows are not copied into the 1-row placeholder (an expanded tensor cannot be written) and nothing is pinned for them
+    orig_wl = cls.weight_loader
+
+    def weight_loader(self, param, loaded_weight, *a, **k):
+        if getattr(self, "_sple_remoto", False) and param.dim() == 2 and param.stride(0) == 0:  # the expanded 1-row placeholder
+            return None
+        return orig_wl(self, param, loaded_weight, *a, **k)
 
     # the global FP8 scale lives in the dropped file: take it from the server (checked against the local header if present)
     fp8 = ne.Qwen4ExpPLEFp8EmbeddingMethod
@@ -194,6 +205,7 @@ def patch():
     dl.filter_duplicate_safetensors_files = filter_duplicate_safetensors_files
     cls.allocate_embedding_weight = allocate_embedding_weight
     cls._lookup = _lookup
+    cls.weight_loader = weight_loader
     fp8.process_weights_after_loading = process_weights_after_loading
     dl.DefaultModelLoader._prepare_weights = _prepare_weights
     cls._service_ple_parcheado = True

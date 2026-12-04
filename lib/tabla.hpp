@@ -34,6 +34,7 @@ struct DescTabla {
   uint64_t filas_por_trozo = 0;
   uint64_t filas = 0;
   uint16_t escala_bf16 = 0;
+  std::string tipo;  // dtype of the shards: "F8_E4M3" or "BF16"
   std::vector<Trozo> trozos;  // ordenados por número
   uint64_t huella() const;
 };

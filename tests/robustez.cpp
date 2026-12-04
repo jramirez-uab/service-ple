@@ -166,6 +166,18 @@ int main(int argc, char** argv) {
   comprobar(rechaza(t), "tabla: datos más allá del final del fichero");
   escribir_safetensors(t, "{" + escala + R"(, "x.shard_0.weight": {"dtype": "F8_E4M3", "shape": [1, 160], "data_offsets": [2, 162]}})");
   comprobar(!rechaza(t), "tabla: la buena se sigue aceptando");
+  // BF16 tables (Qwen4 checkpoints): no scale, rows of 2 bytes per value, reported scale 1.0
+  escribir_safetensors(t, R"({"x.shard_0.weight": {"dtype": "BF16", "shape": [2, 128], "data_offsets": [0, 512]}, "x.shard_1.weight": {"dtype": "BF16", "shape": [1, 128], "data_offsets": [512, 768]}})");
+  bool bf16_ok = false;
+  try {
+    auto dt = leer_cabecera(t);
+    bf16_ok = dt.bytes_fila == 256 && dt.filas == 3 && dt.escala_bf16 == 0x3f80 && dt.tipo == "BF16";
+  } catch (const std::exception&) {}
+  comprobar(bf16_ok, "tabla: acepta una tabla BF16 sin escala (256 B por fila de 128 valores, escala 1.0)");
+  escribir_safetensors(t, R"({"x.shard_0.weight": {"dtype": "F8_E4M3", "shape": [1, 160], "data_offsets": [0, 160]}})");
+  comprobar(rechaza(t), "tabla: una tabla FP8 sin escala se sigue rechazando");
+  escribir_safetensors(t, "{" + escala + R"(, "x.shard_0.weight": {"dtype": "F8_E4M3", "shape": [1, 256], "data_offsets": [2, 258]}, "x.shard_1.weight": {"dtype": "BF16", "shape": [1, 128], "data_offsets": [258, 514]}})");
+  comprobar(rechaza(t), "tabla: rechaza trozos FP8 y BF16 mezclados");
   bool lanza = false;
   try { Cache::crear(huella, 160, uint64_t{1} << 62); } catch (const std::exception&) { lanza = true; }
   comprobar(lanza, "caché: --filas absurdo da error (antes bucle infinito)");
