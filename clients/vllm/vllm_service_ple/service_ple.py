@@ -83,7 +83,7 @@ def patch():
         from vllm.model_executor.model_loader import default_loader as dl
     except Exception:
         return
-    log = init_logger(__name__)
+    log = init_logger("vllm.service_ple")  # under "vllm": vLLM only gives handlers to that tree, so a module-named logger drops INFO
     try:
         import vllm
         # sin _direccion(): al registrar el plugin vLLM aún no tiene su configuración y se guardaría una dirección vacía
