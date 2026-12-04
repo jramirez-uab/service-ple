@@ -120,6 +120,8 @@ Built and tested (`tests/run.sh`, no warnings) on Ubuntu 22.04 (GCC 11.4), Ubunt
 
 **Experimental.** Tested with Qwen3.8 / Swift Flash-Next in vLLM 0.31 (EXL3 checkpoints, TP 1/2 + EP, RTX 3090, L40S, RTX PRO 6000); mode 2.1
 (agent on XFS) serves one production engine.
+Tables: fp8 e4m3 shards with one bf16 scale (Flash-Next), or bf16 shards without a scale (Qwen4 checkpoints, which keep the PLE
+shards inside the model files: gather them into one safetensors file for the server). Mixed shard dtypes are rejected.
 Code comments and the measurement reports in `docs/` are mostly in Spanish.
 
 ## License

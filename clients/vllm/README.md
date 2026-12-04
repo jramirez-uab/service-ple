@@ -8,7 +8,7 @@ and fetches the rows of each step from [service-ple](https://github.com/jramirez
   server, or both;
 - or a **central server** directly.
 
-Independent of the checkpoint format (EXL3, FP8, NVFP4): it hooks `Qwen4ExpPLEPinnedHostEmbedding` in **vLLM 0.31**. It patches vLLM
+Independent of the checkpoint format (EXL3, FP8, NVFP4): it hooks `Qwen4ExpPLEPinnedHostEmbedding` in **vLLM 0.31 and 0.35**. It patches vLLM
 internals (`_lookup`, the weight-file list, the FP8 scale check), so it is tied to that vLLM version.
 
 ```
