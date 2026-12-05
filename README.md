@@ -98,12 +98,31 @@ Without building, from PyPI (x86-64 Linux, glibc ≥ 2.24):
 ```
 uv tool install service-ple                                                    # server, agent, installer (or: pipx install service-ple)
 sudo "$(command -v service-ple-install)" agent --table /xfs/ple-fp8.safetensors   # same options as deploy/install.sh
-pip install vllm-service-ple                                                   # in the vLLM 0.31 environment: plugin + client library
+pip install vllm-service-ple                                                   # in the vLLM environment: plugin + client library
 ```
 The engine then uses `unix:/run/service-ple/agente.sock` (mode 2) or `HOST:18460` (straight to a server). The client waits up to 30 s for
 the local agent (`SERVICE_PLE_ESPERA_LOCAL_MS`) and 2 s for a server (`SERVICE_PLE_ESPERA_MS`); only one agent per table runs on a machine.
 Each run compares what is installed with what it would install, replaces only what differs (atomically), restarts only what uses a
 changed file, and prints what changed; a second run prints `no changes`. `-n` is a dry run, `--no-restart` leaves restarts pending.
+
+## Qwen4 checkpoints
+
+Qwen4 (`Qwen4MoeForConditionalGeneration`, e.g. Qwen/Qwen4-35B-A3B) has the same kind of table: 128 BF16 shards
+(`...ngram_embedding.shard_N.weight`, 41 GB for the 35B-A3B) stored **inside the model files** (`model-ple-*.safetensors`).
+Without service-ple, vLLM pins the whole table in the RAM of every server. With it:
+
+```
+python3 tools/gather_ple_table.py MODEL_DIR /srv/ple/qwen4-ple-bf16.safetensors   # byte copy of the 128 shards into one file
+sudo "$(command -v service-ple-install)" server --table /srv/ple/qwen4-ple-bf16.safetensors --allow "VLLM_HOST"
+vllm serve MODEL_DIR ... --additional-config '{"service_ple": "SERVER_HOST:18460"}'      # vLLM main with Qwen4 support (PR #71659)
+```
+
+The gatherer streams (no torch, no RAM beyond a buffer) and refuses mixed shard dtypes. The server needs the table size in free RAM
+(42 GB for the 35B-A3B). The plugin skips the table at load (a 1-row placeholder), checks the server's fingerprint, and asks for the
+rows of each step. Measured on Qwen4-35B-A3B (BF16 weights, one RTX PRO 6000 96 GB, table on a separate VM): the vLLM job ran with a
+12 GB RAM limit (59 GB with the table pinned in host RAM, even in FP8); KLD against the BF16 reference on the public trace 0.0257
+with the BF16 table through service-ple (0.0285 with an FP8 table in host RAM); the full test battery passed (tools 29/30, needle 8/8
+up to 965k tokens).
 
 ## Build and test
 
@@ -118,8 +137,8 @@ Built and tested (`tests/run.sh`, no warnings) on Ubuntu 22.04 (GCC 11.4), Ubunt
 
 ## Status
 
-**Experimental.** Tested with Qwen3.8 / Swift Flash-Next in vLLM 0.31 (EXL3 checkpoints, TP 1/2 + EP, RTX 3090, L40S, RTX PRO 6000); mode 2.1
-(agent on XFS) serves one production engine.
+**Experimental.** Tested with Qwen3.8 / Swift Flash-Next in vLLM 0.31 (EXL3 checkpoints, TP 1/2 + EP, RTX 3090, L40S, RTX PRO 6000) and
+Qwen4-35B-A3B in vLLM main (BF16 and GPTQ W4A16 checkpoints, L40S, RTX PRO 6000; central server); mode 2.1 (agent on XFS) serves one production engine.
 Tables: fp8 e4m3 shards with one bf16 scale (Flash-Next), or bf16 shards without a scale (Qwen4 checkpoints, which keep the PLE
 shards inside the model files: gather them into one safetensors file for the server). Mixed shard dtypes are rejected.
 Code comments and the measurement reports in `docs/` are mostly in Spanish.
