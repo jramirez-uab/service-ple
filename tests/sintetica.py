@@ -1,7 +1,7 @@
 """Synthetic PLE table with the real layout (shards in alphabetical order, short last shard, bf16 scale) for the tests.
 usage: python3 sintetica.py OUT.safetensors"""
-import json, struct, sys
-F, R, B, ULTIMO = 12, 1000, 160, 377
+import json, os, struct, sys
+F, R, B, ULTIMO = 12, 1000, int(os.environ.get("SINTETICA_BYTES_FILA", "160")), 377
 pre = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
 h = {"__metadata__": {"format": "pt"}, pre + "weight_scale": {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]}}
 blobs, off = [b"\x3c\x80"], 2

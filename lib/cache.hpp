@@ -21,9 +21,10 @@
 
 namespace sple {
 
-inline constexpr uint64_t MAGIA_CACHE = 0x31454843454c5053ull;  // "SPLECHE1"
+// "SPLECHE2": huecos de tamaño según el ancho de fila (SPLECHE1 los tenía fijos de 160 B; un cliente antiguo no abre esta caché)
+inline constexpr uint64_t MAGIA_CACHE = 0x32454843454c5053ull;
 inline constexpr uint32_t VIAS = 8;
-inline constexpr uint32_t MAX_BYTES_FILA = 160;
+inline constexpr uint32_t MAX_BYTES_FILA = 1u << 16;  // Flash-Next: 160 B (FP8); Qwen4: 4 KB (BF16 × 2048)
 
 struct alignas(64) CabeceraCache {
   alignas(8) uint64_t magia;  // se accede con std::atomic_ref: la escribe el agente al final, la leen los motores
@@ -34,20 +35,20 @@ struct alignas(64) CabeceraCache {
   std::atomic<uint64_t> aciertos, fallos, insertadas;  // contadores (los suman los clientes y el agente)
 };
 
+// Hueco = esta cabecera + la fila (bytes_fila redondeado a 16). Conjunto = VIAS huecos + 64 B con la manecilla de CLOCK.
+// Con filas de 160 B queda igual que SPLECHE1 (huecos de 176 B, conjuntos de 1.472 B).
 struct Hueco {
   std::atomic<uint32_t> version;  // impar = escribiéndose
   std::atomic<uint8_t> uso;       // bit de uso para CLOCK
   uint8_t relleno[3];
   alignas(8) uint64_t id;         // id + 1 (0 = vacío); se accede con std::atomic_ref
-  uint8_t fila[MAX_BYTES_FILA];
+  uint8_t* fila() { return reinterpret_cast<uint8_t*>(this) + sizeof(Hueco); }
 };
-static_assert(sizeof(Hueco) == 176);
+static_assert(sizeof(Hueco) == 16);
+inline constexpr size_t COLA_CONJUNTO = 64;  // manecilla (uint32 atómico) + relleno hasta la línea de caché
 
-struct Conjunto {
-  Hueco h[VIAS];
-  std::atomic<uint32_t> mano;  // manecilla de CLOCK (solo el escritor)
-  uint8_t relleno[60];
-};
+inline size_t bytes_hueco(uint32_t bytes_fila) { return sizeof(Hueco) + ((static_cast<size_t>(bytes_fila) + 15) & ~size_t{15}); }
+inline size_t bytes_conjunto(uint32_t bytes_fila) { return VIAS * bytes_hueco(bytes_fila) + COLA_CONJUNTO; }
 
 // SERVICE_PLE_DIR_CACHE: otro directorio (p. ej. para medir con un agente aparte sin tocar la caché del agente de la máquina); por defecto /dev/shm
 inline std::string ruta_cache(uint64_t huella) {
@@ -59,7 +60,7 @@ class Cache {
  public:
   // crear (agente): conjuntos = filas / VIAS redondeado a potencia de 2
   static Cache crear(uint64_t huella, uint32_t bytes_fila, uint64_t filas) {
-    if (bytes_fila > MAX_BYTES_FILA) throw std::runtime_error("filas demasiado anchas para la caché");
+    if (bytes_fila == 0 || bytes_fila > MAX_BYTES_FILA) throw std::runtime_error("filas demasiado anchas para la caché");
     if (filas > (uint64_t{1} << 36)) throw std::runtime_error("caché demasiado grande");  // y el bucle de abajo no puede desbordar
     uint64_t c = 1;
     while (c * VIAS < filas) c <<= 1;
@@ -74,7 +75,7 @@ class Cache {
       throw std::runtime_error(e == EWOULDBLOCK ? "otro agente usa ya la caché de esta tabla en esta máquina (" + ruta + ")" : "flock " + ruta + ".cerrojo");
     }
     struct Guarda { int& fd; ~Guarda() { if (fd >= 0) ::close(fd); } } guarda{cerrojo};  // si algo de abajo lanza, se suelta
-    size_t tam = sizeof(CabeceraCache) + c * sizeof(Conjunto);
+    size_t tam = sizeof(CabeceraCache) + c * bytes_conjunto(bytes_fila);
     // de otro tamaño (otro --filas): fichero nuevo, nunca ftruncate del que tienen mapeado los motores (con uno más pequeño, SIGBUS);
     // los motores siguen con el antiguo, que sigue siendo correcto (filas que no cambian), hasta que ven el nuevo (vigente())
     int fd = ::open(ruta.c_str(), O_RDWR | O_CLOEXEC);
@@ -90,6 +91,7 @@ class Cache {
       if (::ftruncate(fd, static_cast<off_t>(tam)) != 0) { ::close(fd); throw std::runtime_error("ftruncate " + ruta); }
     }
     Cache k(fd, tam);
+    k.geometria(c, bytes_fila);
     auto* cab = k.cab_;
     if (!reutilizar || std::atomic_ref<uint64_t>(cab->magia).load(std::memory_order_acquire) != MAGIA_CACHE || cab->huella != huella || cab->conjuntos != c || cab->bytes_fila != bytes_fila) {
       std::memset(static_cast<void*>(k.base_), 0, tam);  // nueva (o de otra tabla/tamaño): vacía
@@ -100,14 +102,16 @@ class Cache {
       // un agente anterior que murió a medio escribir deja huecos con versión impar: los lectores los saltarían siempre y el escritor,
       // al reutilizarlos, pondría la versión en par mientras escribe. Se vacían (aquí no hay otro escritor).
       for (uint64_t i = 0; i < c; ++i)
-        for (auto& h : k.conj_[i].h)
+        for (uint32_t w = 0; w < VIAS; ++w) {
+          Hueco& h = k.hueco(i, w);
           if (uint32_t v = h.version.load(std::memory_order_relaxed); v & 1u) {
             std::atomic_ref<uint64_t>(h.id).store(0, std::memory_order_relaxed);
             h.version.store(v + 1, std::memory_order_release);
           }
+        }
       k.reutilizada_ = true;
     }
-    k.conjuntos_ = c; k.bf_ = bytes_fila; k.huella_ = huella;
+    k.huella_ = huella;
     k.cerrojo_ = cerrojo; cerrojo = -1;
     return k;
   }
@@ -123,11 +127,12 @@ class Cache {
     // la cabecera viene de un fichero de /dev/shm: se valida todo lo que luego da tamaños o índices
     const auto& cab = *k.cab_;
     const uint64_t c = cab.conjuntos;
-    if (std::atomic_ref<uint64_t>(k.cab_->magia).load(std::memory_order_acquire) != MAGIA_CACHE || cab.huella != huella || cab.vias != VIAS || cab.bytes_fila == 0 || cab.bytes_fila > MAX_BYTES_FILA ||
-        c == 0 || (c & (c - 1)) != 0 || c > (static_cast<size_t>(st.st_size) - sizeof(CabeceraCache)) / sizeof(Conjunto) ||
-        sizeof(CabeceraCache) + c * sizeof(Conjunto) != static_cast<size_t>(st.st_size)) return false;
+    const uint32_t bf = cab.bytes_fila;
+    if (std::atomic_ref<uint64_t>(k.cab_->magia).load(std::memory_order_acquire) != MAGIA_CACHE || cab.huella != huella || cab.vias != VIAS || bf == 0 || bf > MAX_BYTES_FILA ||
+        c == 0 || (c & (c - 1)) != 0 || c > (static_cast<size_t>(st.st_size) - sizeof(CabeceraCache)) / bytes_conjunto(bf) ||
+        sizeof(CabeceraCache) + c * bytes_conjunto(bf) != static_cast<size_t>(st.st_size)) return false;
     // copia propia de la geometría: lo que haya después en la cabecera compartida no puede llevar a este proceso fuera de su mmap
-    k.conjuntos_ = c; k.bf_ = cab.bytes_fila; k.huella_ = huella;
+    k.geometria(c, bf); k.huella_ = huella;
     out = std::move(k);
     return true;
   }
@@ -138,7 +143,7 @@ class Cache {
     if (this != &o) {
       cerrar();
       base_ = o.base_; tam_ = o.tam_; cab_ = o.cab_; conj_ = o.conj_; reutilizada_ = o.reutilizada_;
-      conjuntos_ = o.conjuntos_; bf_ = o.bf_; huella_ = o.huella_; ino_ = o.ino_; cerrojo_ = o.cerrojo_;
+      conjuntos_ = o.conjuntos_; bf_ = o.bf_; sh_ = o.sh_; sc_ = o.sc_; huella_ = o.huella_; ino_ = o.ino_; cerrojo_ = o.cerrojo_;
       o.base_ = nullptr; o.cerrojo_ = -1;
     }
     return *this;
@@ -157,13 +162,14 @@ class Cache {
 
   // lector: copia la fila si está; marca el bit de uso
   bool leer(uint64_t id, uint8_t* dst) const {
-    Conjunto& s = conj_[conjunto(id)];
+    const uint64_t c = conjunto(id);
     const uint32_t bf = bf_;
-    for (auto& h : s.h) {
+    for (uint32_t w = 0; w < VIAS; ++w) {
+      Hueco& h = hueco(c, w);
       uint32_t v1 = h.version.load(std::memory_order_acquire);
       if (v1 & 1u) continue;
       if (id_de(h) != id + 1) continue;
-      std::memcpy(dst, h.fila, bf);
+      std::memcpy(dst, h.fila(), bf);
       std::atomic_thread_fence(std::memory_order_acquire);
       if (h.version.load(std::memory_order_relaxed) != v1 || id_de(h) != id + 1) return false;  // a medio cambiar: fallo
       h.uso.store(1, std::memory_order_relaxed);
@@ -174,26 +180,30 @@ class Cache {
 
   // escritor (un solo hilo a la vez): inserta o refresca; expulsa con CLOCK
   void escribir(uint64_t id, const uint8_t* src) {
-    Conjunto& s = conj_[conjunto(id)];
-    for (auto& h : s.h)
-      if (id_de(h) == id + 1) { h.uso.store(1, std::memory_order_relaxed); return; }
+    const uint64_t c = conjunto(id);
+    for (uint32_t w = 0; w < VIAS; ++w)
+      if (Hueco& h = hueco(c, w); id_de(h) == id + 1) { h.uso.store(1, std::memory_order_relaxed); return; }
     Hueco* v = nullptr;
-    for (auto& h : s.h) if (id_de(h) == 0) { v = &h; break; }
+    for (uint32_t w = 0; w < VIAS && !v; ++w) if (Hueco& h = hueco(c, w); id_de(h) == 0) v = &h;
+    std::atomic<uint32_t>& mano = mano_de(c);
     while (!v) {
-      uint32_t m = s.mano.load(std::memory_order_relaxed);
-      Hueco& h = s.h[m % VIAS];
-      s.mano.store(m + 1, std::memory_order_relaxed);
+      uint32_t m = mano.load(std::memory_order_relaxed);
+      Hueco& h = hueco(c, m % VIAS);
+      mano.store(m + 1, std::memory_order_relaxed);
       if (h.uso.exchange(0, std::memory_order_relaxed) == 0) v = &h;
     }
     uint32_t ver = v->version.load(std::memory_order_relaxed);
     v->version.store(ver + 1, std::memory_order_relaxed);  // impar: escribiéndose
     std::atomic_thread_fence(std::memory_order_release);
     std::atomic_ref<uint64_t>(v->id).store(id + 1, std::memory_order_relaxed);
-    std::memcpy(v->fila, src, bf_);
+    std::memcpy(v->fila(), src, bf_);
     v->uso.store(1, std::memory_order_relaxed);
     v->version.store(ver + 2, std::memory_order_release);
     cab_->insertadas.fetch_add(1, std::memory_order_relaxed);
   }
+
+  // hueco w del conjunto c (también para las pruebas)
+  Hueco& hueco(uint64_t c, uint32_t w) const { return *reinterpret_cast<Hueco*>(conj_ + c * sc_ + w * sh_); }
 
  private:
   Cache(int fd, size_t tam) : tam_(tam) {
@@ -204,8 +214,12 @@ class Cache {
     if (p == MAP_FAILED) throw std::runtime_error("mmap de la caché");
     base_ = static_cast<uint8_t*>(p);
     cab_ = reinterpret_cast<CabeceraCache*>(base_);
-    conj_ = reinterpret_cast<Conjunto*>(base_ + sizeof(CabeceraCache));
+    conj_ = base_ + sizeof(CabeceraCache);
   }
+  void geometria(uint64_t conjuntos, uint32_t bytes_fila) {
+    conjuntos_ = conjuntos; bf_ = bytes_fila; sh_ = bytes_hueco(bytes_fila); sc_ = bytes_conjunto(bytes_fila);
+  }
+  std::atomic<uint32_t>& mano_de(uint64_t c) const { return *reinterpret_cast<std::atomic<uint32_t>*>(conj_ + c * sc_ + VIAS * sh_); }
   // id lo escribe el agente mientras los motores lo leen: atómico (relajado; el orden lo da la versión)
   static uint64_t id_de(Hueco& h) { return std::atomic_ref<uint64_t>(h.id).load(std::memory_order_relaxed); }
   void cerrar() { if (base_) ::munmap(base_, tam_); base_ = nullptr; if (cerrojo_ >= 0) ::close(cerrojo_); cerrojo_ = -1; }
@@ -214,9 +228,10 @@ class Cache {
   uint8_t* base_ = nullptr;
   size_t tam_ = 0;
   CabeceraCache* cab_ = nullptr;
-  Conjunto* conj_ = nullptr;
+  uint8_t* conj_ = nullptr;
   bool reutilizada_ = false;
   uint64_t conjuntos_ = 0, huella_ = 0;
+  size_t sh_ = 0, sc_ = 0;  // bytes de un hueco y de un conjunto
   uint32_t bf_ = 0;
   ino_t ino_ = 0;
   int cerrojo_ = -1;  // solo en la del agente (crear)

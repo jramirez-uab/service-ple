@@ -94,11 +94,10 @@ int main(int argc, char** argv) {
     std::memset(fila, 7, sizeof fila);
     k.escribir(5, fila);
     // hueco del id 5 con versión impar (escritura a medias)
-    auto* base = reinterpret_cast<uint8_t*>(&k.cabecera()) + sizeof(CabeceraCache);
     bool marcado = false;
     for (uint64_t i = 0; i < k.capacidad(); ++i) {
-      auto* h = reinterpret_cast<Hueco*>(base + (i / VIAS) * sizeof(Conjunto) + (i % VIAS) * sizeof(Hueco));
-      if (h->id == 6) { h->version.fetch_add(1); marcado = true; }
+      Hueco& h = k.hueco(i / VIAS, i % VIAS);
+      if (h.id == 6) { h.version.fetch_add(1); marcado = true; }
     }
     comprobar(marcado, "caché: hueco del id 5 marcado como escritura a medias");
   }

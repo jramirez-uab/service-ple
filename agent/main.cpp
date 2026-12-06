@@ -362,7 +362,7 @@ int main(int argc, char** argv) {
     }
     log("tabla {:016x} ({} filas × {} B) desde {}; caché {} en {} filas ({:.1f} GB){}", ag.info.huella, ag.info.filas, ag.info.bytes_fila,
         ag.servidor ? servidor : fichero,
-        ruta_cache(ag.info.huella), ag.cache.capacidad(), ag.cache.capacidad() * sizeof(Hueco) / 1e9, ag.cache.reutilizada() ? ", reutilizada" : ", nueva");
+        ruta_cache(ag.info.huella), ag.cache.capacidad(), ag.cache.capacidad() / VIAS * bytes_conjunto(ag.info.bytes_fila) / 1e9, ag.cache.reutilizada() ? ", reutilizada" : ", nueva");
 
     if (socket_ruta.size() >= sizeof(sockaddr_un::sun_path)) throw std::runtime_error("ruta de socket demasiado larga: " + socket_ruta);
     auto barra = socket_ruta.rfind('/');
