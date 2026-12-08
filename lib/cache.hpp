@@ -209,7 +209,10 @@ class Cache {
   Cache(int fd, size_t tam) : tam_(tam) {
     struct stat st{};
     if (::fstat(fd, &st) == 0) ino_ = st.st_ino;
-    void* p = ::mmap(nullptr, tam, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    // MAP_POPULATE: map every page up front. Without it each first touch of a slot is a minor fault (~6 us on shmem), which
+    // doubled the proxy's cost for misses (120 new rows: 1.46 ms vs 0.74 ms) and also hit engines reading the cache.
+    // Costs ~1.3 s at open for a 4.7 GB cache and commits its RAM at start instead of lazily.
+    void* p = ::mmap(nullptr, tam, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, 0);
     ::close(fd);
     if (p == MAP_FAILED) throw std::runtime_error("mmap de la caché");
     base_ = static_cast<uint8_t*>(p);
