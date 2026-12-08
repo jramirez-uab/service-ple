@@ -19,12 +19,15 @@ It never converts fp8: the engine's GPU dequantizes, as it already does with the
 
 ## Client library (`libserviceple.so`, C ABI)
 - `sple_abrir("dest;dest;...")`: destinations in order of preference (`unix:/path` for the local proxy, `host:port` for a server).
+- `file:/path/table.safetensors` (at most one) is the last resort wherever it appears: the engine reads its local copy of the table
+  itself (`pread`, same fingerprint required) when neither the proxy nor the server answers, instead of going on with zeros. No shared
+  cache and no profile deltas on that path; the network is retried every 5 s. `file:` alone also works (local table, nothing else).
 - `sple_filas(ids, n, lo, hi, out)`: only ids in `[lo, hi)` are requested (deduplicated); others get zeros. Under tensor parallelism each rank
   owns a vocabulary range, so the engine's all-reduce of raw fp8 bytes stays exact.
 - `sple_encolar(stream, ...)`: the same, enqueued on a CUDA stream as a host node (`cuLaunchHostFunc`, driver API loaded at run time). vLLM
   captures the PLE lookup inside its CUDA graphs; the remote fetch becomes three capturable steps (ids GPU→pinned host, host node, rows
   pinned host→GPU) on the PLE prefetch stream, so the network wait overlaps the previous layer and Python never blocks.
-- Failure handling: bounded waits (connect 300 ms, reply 2 s), immediate reconnect after a broken connection, then every 5 s; zeros meanwhile;
+- Failure handling: bounded waits (connect 300 ms, reply 2 s), immediate reconnect after a broken connection, then every 5 s; zeros meanwhile (the local file instead, with `file:`);
   warnings on stderr when it starts, every minute and when it recovers. `SERVICE_PLE_DEGRADAR=0` fails instead.
 - Reads the proxy's shared cache directly (no syscall on a hit) and asks only for the misses.
 

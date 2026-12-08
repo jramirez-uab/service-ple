@@ -7,7 +7,8 @@
 extern "C" {
 #endif
 
-/* "dest[;dest...]", each "unix:/path" (local proxy) or "host:port" (server), tried in that order → handle, or NULL with the reason in err */
+/* "dest[;dest...]", each "unix:/path" (local proxy) or "host:port" (server), tried in that order, plus at most one "file:/path" (local
+ * copy of the table, read by the caller itself as the last resort) → handle, or NULL with the reason in err */
 void* sple_abrir(const char* direccion, char* err, int errlen);
 /* Do not close while work queued with sple_encolar, or CUDA graphs that captured it, still use the handle. */
 void sple_cerrar(void* h);

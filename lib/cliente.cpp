@@ -34,6 +34,7 @@
 
 #include "cache.hpp"
 #include "protocolo.hpp"
+#include "tabla.hpp"
 
 namespace {
 
@@ -92,9 +93,17 @@ struct Conexion {
   bool agotado = false;  // el último fallo fue por tiempo (servidor colgado): no reintentar en el acto
   Reloj::time_point proxima_cache{};      // sin caché del proxy: se vuelve a buscar cada 30 s (el proxy puede arrancar después que el motor)
   size_t usado = 0;                       // índice en destinos del que está en uso
+  // último recurso, "file:/ruta" (2026-12-08): copia local de la tabla (misma huella) que el motor lee él mismo con pread cuando no
+  // responden ni el proxy ni el servidor. Sin caché compartida ni deltas de perfil: solo evita los ceros.
+  std::string fichero;
+  DescTabla tabla;
+  int fd_fichero = -1;
+  bool en_fichero = false;
+  uint64_t pasos_fichero = 0;
+  Reloj::time_point en_fichero_desde{};
   Reloj::time_point proximo_preferido{};  // en un destino de respaldo: cada 30 s se prueba el primero (el proxy puede haber vuelto)
 
-  ~Conexion() { cerrar(); }
+  ~Conexion() { cerrar(); if (fd_fichero >= 0) ::close(fd_fichero); }
   void cerrar() { if (fd >= 0) ::close(fd); fd = -1; }
 
   // prueba los destinos en orden
@@ -285,6 +294,61 @@ struct Conexion {
     return true;
   }
 
+  // abre la copia local. Si ya hay conexión, tiene que ser la misma tabla (huella); si no la hay, la tabla del fichero fija la huella
+  // que el servidor tendrá que dar al volver. Devuelve false con el motivo en error.
+  bool abrir_fichero() {
+    try {
+      DescTabla d = leer_cabecera(fichero);
+      if (huella0 && d.huella() != huella0) {
+        error = "el fichero " + fichero + " es otra tabla (huella distinta de la del servidor): no se usa";
+        return false;
+      }
+      if (d.filas > (uint64_t{1} << 32)) { error = "el fichero " + fichero + " tiene demasiadas filas"; return false; }
+      int f = ::open(fichero.c_str(), O_RDONLY | O_CLOEXEC);
+      if (f < 0) { error = "no se puede abrir " + fichero + ": " + std::strerror(errno); return false; }
+      tabla = std::move(d);
+      fd_fichero = f;
+      if (!huella0) {
+        info = Info{tabla.filas, tabla.bytes_fila, tabla.escala_bf16, 0, tabla.huella()};
+        huella0 = info.huella;
+      }
+      return true;
+    } catch (const std::exception& e) {
+      error = "fichero " + fichero + ": " + e.what();
+      return false;
+    }
+  }
+
+  // ids → filas desde la copia local (ids ya dentro de la tabla)
+  bool leer_fichero(const std::vector<uint32_t>& q, std::vector<uint8_t>& out) {
+    const uint32_t bf = tabla.bytes_fila;
+    out.resize(q.size() * bf);
+    for (size_t i = 0; i < q.size(); ++i) {
+      const uint64_t t = q[i] / tabla.filas_por_trozo, f = q[i] % tabla.filas_por_trozo;
+      errno = 0;
+      if (t >= tabla.trozos.size() || f >= tabla.trozos[t].filas ||
+          ::pread(fd_fichero, out.data() + i * bf, bf, static_cast<off_t>(tabla.trozos[t].desplazamiento + f * bf)) != static_cast<ssize_t>(bf)) {
+        error = "lectura de " + fichero + ": " + (errno ? std::strerror(errno) : "fila fuera del fichero");
+        return false;
+      }
+    }
+    return true;
+  }
+  void a_fichero(const std::string& motivo) {
+    ++pasos_fichero;
+    if (en_fichero) return;
+    en_fichero = true;
+    en_fichero_desde = Reloj::now();
+    aviso("sin proxy ni servidor (" + motivo + "); se leen las filas del fichero local " + fichero + " y se reintenta la red cada 5 s");
+  }
+  void fuera_de_fichero() {
+    if (!en_fichero) return;
+    en_fichero = false;
+    aviso("red recuperada tras " + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(Reloj::now() - en_fichero_desde).count()) +
+          " s; " + std::to_string(pasos_fichero) + " pasos se sirvieron del fichero local");
+    pasos_fichero = 0;
+  }
+
   // ids → filas (en el mismo orden)
   bool pedir(const std::vector<uint32_t>& q, std::vector<uint8_t>& out) {
     Cabecera c{MAGIA, VERSION, OP_FILAS, static_cast<uint32_t>(q.size()), OK};
@@ -376,17 +440,35 @@ void* sple_abrir(const char* direccion, char* err, int errlen) {
 
 static void* sple_abrir_impl(const char* direccion, char* err, int errlen) {
   // "destino[;destino...]": cada destino es "unix:/ruta" (proxy local) o "host:puerto" (servidor); se usan en ese orden
+  // "file:/ruta" (como mucho uno) es el último recurso, sea cual sea su posición: la copia local que el motor lee él mismo
   std::string d = direccion ? direccion : "";
   std::unique_ptr<Conexion> propia(new Conexion);  // se libera sola si algo lanza a medio camino
   auto* c = propia.get();
   for (size_t i = 0; i <= d.size();) {
     size_t j = d.find(';', i);
     if (j == std::string::npos) j = d.size();
-    if (j > i) c->destinos.push_back(d.substr(i, j - i));
+    if (j > i) {
+      std::string uno = d.substr(i, j - i);
+      if (!uno.starts_with("file:")) c->destinos.push_back(uno);
+      else if (!c->fichero.empty()) { copiar_error("más de un destino file:", err, errlen); return nullptr; }
+      else if (uno.size() == 5) { copiar_error("destino file: sin ruta", err, errlen); return nullptr; }
+      else c->fichero = uno.substr(5);
+    }
     i = j + 1;
   }
-  if (c->destinos.empty()) { copiar_error("dirección vacía", err, errlen); return nullptr; }
-  if (!c->conectar()) { copiar_error(c->error, err, errlen); return nullptr; }
+  if (c->destinos.empty() && c->fichero.empty()) { copiar_error("dirección vacía", err, errlen); return nullptr; }
+  const bool red = !c->destinos.empty() && c->conectar();
+  const std::string error_red = c->error;
+  if (!red && c->fichero.empty()) { copiar_error(error_red, err, errlen); return nullptr; }
+  if (!c->fichero.empty() && !c->abrir_fichero()) {
+    if (!red) { copiar_error((error_red.empty() ? "" : error_red + "; ") + c->error, err, errlen); return nullptr; }
+    aviso(c->error);  // la red funciona: se sigue sin respaldo local
+  }
+  if (!red && c->destinos.empty()) return propia.release();  // solo fichero
+  if (!red) {
+    c->proximo_intento = Reloj::now() + std::chrono::seconds(5);
+    c->a_fichero(error_red);
+  }
   return propia.release();
 }
 
@@ -471,9 +553,16 @@ int sple_filas_impl(Conexion* c, const int64_t* ids, uint64_t n, int64_t lo, int
       if (!ok && c->agotado) c->proximo_intento = Reloj::now() + std::chrono::seconds(5);
       // reconexión: enseguida si la conexión se acaba de romper (p. ej. el servidor se reinició); si está caído, cada 5 s
       // (si la conexión sigue abierta, el fallo es del proxy sin origen: no se reconecta, el paso va con ceros)
-      if (!ok && c->fd < 0 && Reloj::now() >= c->proximo_intento) {
+      if (!ok && c->fd < 0 && !c->destinos.empty() && Reloj::now() >= c->proximo_intento) {
         ok = c->conectar() && c->pedir(c->faltan, c->recibidas);
         if (!ok) c->proximo_intento = Reloj::now() + std::chrono::seconds(5);
+      }
+      if (!ok && c->fd_fichero >= 0) {  // último recurso: la copia local
+        const std::string motivo = c->destinos.empty() ? "solo fichero" : c->error;
+        ok = c->leer_fichero(c->faltan, c->recibidas);
+        if (ok && !c->destinos.empty()) c->a_fichero(motivo);
+      } else if (ok) {
+        c->fuera_de_fichero();
       }
       if (!ok) {
         error = c->error;

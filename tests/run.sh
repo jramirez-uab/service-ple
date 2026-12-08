@@ -52,3 +52,17 @@ sleep 2; kill $S3; wait $S3 2>/dev/null || true; wait $L || true
 v=$($P --servidor "unix:$T/e.sock" | tail -1)
 grep -q "errores 0$" $T/corte.out && [ "$v" = "RESULTADO: OK" ] && echo "RESULTADO: OK" || echo "RESULTADO: FALLO (servidor caído con disco: $v; $(tail -1 $T/corte.out))"
 kill $E; wait $E 2>/dev/null || true
+# "file:" destination (the engine reads its local copy itself): file only; proxy and server down from the start; the proxy dies mid-load
+# (no request fails or goes with zeros); a file of another table is refused and the network is used.
+$P --servidor "file:$T/t.safetensors" | tail -1
+$P --servidor "unix:$T/nada.sock;127.0.0.1:1;file:$T/t.safetensors" 2>/dev/null | tail -1
+$B/service-ple-server --fichero $T/t.safetensors --puerto 18496 > $T/s4.log 2>&1 & S4=$!; sleep 1
+$B/service-ple-proxy --servidor 127.0.0.1:18496 --socket $T/f.sock --filas 1024 > $T/f.log 2>&1 & F=$!; sleep 2
+SERVICE_PLE_DEGRADAR=0 $B/service-ple-carga "unix:$T/f.sock;file:$T/t.safetensors" 1 256 6 > $T/ff.out 2>&1 & L=$!
+sleep 2; kill $F $S4; wait $F $S4 2>/dev/null || true; wait $L || true
+grep -q "errores 0$" $T/ff.out && grep -q "fichero local" $T/ff.out && echo "RESULTADO: OK" || echo "RESULTADO: FALLO (file: tras caer proxy y servidor: $(tail -2 $T/ff.out))"
+SINTETICA_BYTES_FILA=128 python3 "$(dirname "$0")/sintetica.py" $T/otra.safetensors > /dev/null
+$B/service-ple-server --fichero $T/t.safetensors --puerto 18495 > $T/s5.log 2>&1 & S5=$!; sleep 1
+v=$($P --servidor "127.0.0.1:18495;file:$T/otra.safetensors" 2>$T/otra.err | tail -1)
+[ "$v" = "RESULTADO: OK" ] && grep -q "otra tabla" $T/otra.err && echo "RESULTADO: OK" || echo "RESULTADO: FALLO (file: de otra tabla: $v; $(tail -1 $T/otra.err))"
+kill $S5; wait $S5 2>/dev/null || true

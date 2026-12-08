@@ -21,7 +21,8 @@ target_include_directories(sple_tabla PUBLIC lib)
 # client library with a C ABI (ctypes from Python engines, direct link from C++ engines)
 add_library(serviceple SHARED lib/cliente.cpp)
 target_include_directories(serviceple PUBLIC lib)
-target_link_libraries(serviceple PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+target_link_libraries(serviceple PRIVATE sple_tabla Threads::Threads ${CMAKE_DL_LIBS})   # sple_tabla: the "file:" destination
+target_link_options(serviceple PRIVATE -Wl,--exclude-libs,ALL)   # only the C ABI is exported, not the C++ of sple_tabla
 
 # Python wheels (scikit-build-core). SPLE_WHEEL=connector (pyproject.toml at the root): only the client library and its header, inside the
 # service_ple_connector package. SPLE_WHEEL=servicios (packaging/service-ple): the server, the proxy and the installer as commands (see the end).
