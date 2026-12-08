@@ -2,7 +2,7 @@
 """Gather the PLE / n-gram embedding table of this checkpoint into one safetensors file for service-ple.
 
 Qwen4 keeps its n-gram table (128 shards, `...ngram_embedding.shard_N.weight`, BF16) inside the model files
-`model-ple-*.safetensors`. service-ple's server and agent read the table from ONE safetensors file. This script copies the
+`model-ple-*.safetensors`. service-ple's server and proxy read the table from ONE safetensors file. This script copies the
 shard tensors byte for byte into that file: no torch, no conversion, and it streams, so it needs no RAM beyond a buffer.
 
 usage: python3 gather_ple_table.py MODEL_DIR OUT.safetensors

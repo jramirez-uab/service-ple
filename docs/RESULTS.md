@@ -54,7 +54,7 @@ Filling with the same head's row of the previous token instead of zeros: 1.5563 
   the engine reconnects on its own ("662 steps and 42,064 rows were zeros").
 - Hung server (SIGSTOP): one step waits 2 s (`SERVICE_PLE_ESPERA_MS`), then zeros until it answers again.
 
-## Agent cache (16 M rows, 2.8 GB)
+## Proxy cache (16 M rows, 2.8 GB)
 - Two consecutive vLLM runs on the same texts: 26-32 % hits cold, **97 %** warm; speed unchanged (the network path is already fast).
 - Access profile, 6 sources (English/Spanish/Catalan/Chinese Wikipedia, arXiv abstracts, code), 4 M tokens each + a 24 M-token mix,
   steady-state LRU (Che approximation): mix 42 % (1 M rows) · 52 % (4 M) · 62 % (16 M) · 72 % (64 M); per source at 16 M: 46 % (zh) to 92 % (code).

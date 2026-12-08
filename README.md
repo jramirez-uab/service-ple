@@ -10,19 +10,19 @@ pinned allocator: **64 GiB of RAM per server instance**, on every machine that r
 
 1. **A local service instead of a table inside the engine.** With the plugin, vLLM no longer loads the table: it allocates a 1-row
    placeholder and asks service-ple for the rows of each step. The 64 GiB of pinned RAM per server go away.
-2. **One agent per machine, with a cache shared by every engine on it** (`/dev/shm`, read by the engines without locks). Rows that are not in
+2. **One proxy per machine, with a cache shared by every engine on it** (`/dev/shm`, read by the engines without locks). Rows that are not in
    the cache come from one of two sources, or both; which ones to use depends on your infrastructure and hardware:
    - **2.1 the local table file** (no network). Needs the file on a file system with fast 4 KB random reads (XFS on NVMe measured; not ZFS,
      see below).
    - **2.2 a central server** that holds the one copy of the table in RAM for all the machines, for example on a separate virtual machine
-     without GPU. The agent forwards the misses to it.
+     without GPU. The proxy forwards the misses to it.
 
-   **Combined**, the agent asks the server and falls back to the local file after N consecutive network failures, retrying the network
+   **Combined**, the proxy asks the server and falls back to the local file after N consecutive network failures, retrying the network
    every 30 s. Without either source at hand, the engine goes on with zeros for the missing rows (measured cost below) and reconnects on
    its own.
 
 ```
-  engine ──(thin plugin)──→ libserviceple.so ──→ service-ple-agent (per machine) ──→ service-ple-server (table in RAM)   [2.2]
+  engine ──(thin plugin)──→ libserviceple.so ──→ service-ple-proxy (per machine) ──→ service-ple-server (table in RAM)   [2.2]
                                  │                   ├─ shared cache in /dev/shm         (one per site / cluster)
                                  └─ reads the shared └─ local table file                [2.1, or fallback when combined]
                                     cache directly
@@ -31,16 +31,16 @@ pinned allocator: **64 GiB of RAM per server instance**, on every machine that r
 | Component | What it does |
 |---|---|
 | `service-ple-server` | Loads the table once into RAM (1 GiB pages when available) and returns rows over TCP. No GPU, no fp8 hardware: it only copies bytes. An old 64 GB machine is enough. |
-| `service-ple-agent` | One per machine, shared by every engine on it. Keeps a cache of hot rows in shared memory (set-associative, CLOCK eviction, seqlock per slot) that engines read without locks; asks the server for misses; falls back to the local table file after N consecutive network failures, or works disk-only without a server. |
+| `service-ple-proxy` | One per machine, shared by every engine on it. Keeps a cache of hot rows in shared memory (set-associative, CLOCK eviction, seqlock per slot) that engines read without locks; asks the server for misses; falls back to the local table file after N consecutive network failures, or works disk-only without a server. |
 | `libserviceple.so` | Client library with a C ABI. Requests unique sorted ids, scatters rows, fills zeros outside the rank's vocabulary range (exact under tensor parallelism). Degrades to zeros if nothing answers, reconnects on its own, warns in stderr. `sple_encolar` enqueues the fetch as a CUDA **host node** (`cuLaunchHostFunc`), so it works inside captured CUDA graphs. |
-| `clients/vllm` | vLLM general plugin (`vllm-service-ple`). Enabled per server with `--additional-config '{"service_ple": "unix:/run/service-ple/agente.sock;HOST:18460"}'`; inert otherwise. Skips loading the table file, allocates a 1-row placeholder, checks the server's table fingerprint and scale. |
+| `clients/vllm` | vLLM general plugin (`service-ple-connector-vllm`). Enabled per server with `--additional-config '{"service_ple": "unix:/run/service-ple/proxy.sock;HOST:18460"}'`; inert otherwise. Skips loading the table file, allocates a 1-row placeholder, checks the server's table fingerprint and scale. |
 
-## Measured: agent on the local file (mode 2.1, 2026-10-16)
+## Measured: proxy on the local file (mode 2.1, 2026-10-16)
 
-vLLM 0.31, Flash-Next EXL3 4.05 bpw on one RTX PRO 6000 (KV fp8, 262k context), agent with a 16 M-row cache (3 GB), table file on XFS on NVMe.
+vLLM 0.31, Flash-Next EXL3 4.05 bpw on one RTX PRO 6000 (KV fp8, 262k context), proxy with a 16 M-row cache (3 GB), table file on XFS on NVMe.
 Prompts are real text (documents and code, 17k-23.5k tokens), each sent once with a new prefix so vLLM recomputes the prefill.
 
-| | server on the same machine, no agent | agent on the local file, cold cache | same, warm cache |
+| | server on the same machine, no proxy | proxy on the local file, cold cache | same, warm cache |
 |---|---|---|---|
 | Prefill, 21,328 tokens | 4.98 s | 5.13 s | 4.98 s |
 | Prefill, 23,528 tokens | 5.81 s | 5.85 s | 5.78 s |
@@ -51,9 +51,9 @@ Prompts are real text (documents and code, 17k-23.5k tokens), each sent once wit
 **The file system matters.** Each missing row is one random 4 KB read, for 160 bytes. Random 4 KB reads on the same NVMe
 (`service-ple-lecturas`, 64 threads): XFS 409,000-426,000/s; **ZFS about 95,000/s even with recordsize=4K** (dataset or zvol, with or without
 O_DIRECT); ZFS with the default 1 MB records, about 3,000/s. With a cold cache and a 15,600-token prompt of random dictionary words (worst case: ~190,000 missing rows), the prefill took 3.9 s
-with the server, 6.0 s with the agent on ZFS (4K) and 4.3 s on XFS. ext4 has not been measured.
-The agent warns at startup when the file is on ZFS or has blocks over 16 KB. `bench/disco.sh table.safetensors` measures a file system
-and an agent on it (rows/s and latency) without touching the machine's agent.
+with the server, 6.0 s with the proxy on ZFS (4K) and 4.3 s on XFS. ext4 has not been measured.
+The proxy warns at startup when the file is on ZFS or has blocks over 16 KB. `bench/disco.sh table.safetensors` measures a file system
+and a proxy on it (rows/s and latency) without touching the machine's proxy.
 
 ## Measured: central server (2026-10-15, vLLM 0.31, Flash-Next EXL3 2.25 bpw, TP 2 + EP)
 
@@ -65,7 +65,7 @@ and an agent on it (rows/s and latency) without touching the machine's agent.
 | Log-likelihood | identical within run-to-run noise (rows are byte-identical) | |
 
 - 2 × L40S, KV fp8, MTP 3: 107 tok/s with one session; 8 sessions of ~138k tokens at once without preemption; 8/8 needles at 236k; 10 GB of host RAM.
-- Agent with a 16 M-row cache (2.8 GB): 97 % hits on repeated content; 26-32 % on new text.
+- Proxy with a 16 M-row cache (2.8 GB): 97 % hits on repeated content; 26-32 % on new text.
 - Access profile (6 sources, 24 M tokens): an LRU cache of 16 M rows gets ~62 % hits on a mix; strong cross-domain bias (a cache learned on
   Spanish Wikipedia gets 10-26 % on other sources), so the cache must learn online. 17-30 % of a prompt's rows are duplicates.
 - Missing rows filled with zeros: +0.1 % NLL at 5 % missing, +0.4 % at 20 %, +3.0 % without the table at all. Zeros are fine for short outages.
@@ -89,19 +89,19 @@ Details and raw numbers: `docs/RESULTS.md` and the access-profile reports in `do
 
 ```
 deploy/install.sh server --table /path/ple-fp8.safetensors --allow "ENGINE_HOST_1 ENGINE_HOST_2"   # machine with the table in RAM
-deploy/install.sh agent  --table /xfs/ple-fp8.safetensors                                         # mode 2.1: agent on the local file
-deploy/install.sh agent  --server SERVER_HOST:18460                                               # mode 2.2: central server
-deploy/install.sh agent  --server SERVER_HOST:18460 --table /local/copy/ple-fp8.safetensors      # modes 2.2 + 2.1: server, local file as fallback
+deploy/install.sh proxy  --table /xfs/ple-fp8.safetensors                                         # mode 2.1: proxy on the local file
+deploy/install.sh proxy  --server SERVER_HOST:18460                                               # mode 2.2: central server
+deploy/install.sh proxy  --server SERVER_HOST:18460 --table /local/copy/ple-fp8.safetensors      # modes 2.2 + 2.1: server, local file as fallback
 deploy/install.sh plugin --python /path/to/vllm-venv/bin/python                                  # each vLLM environment
 ```
 Without building, from PyPI (x86-64 Linux, glibc ≥ 2.24):
 ```
-uv tool install service-ple                                                    # server, agent, installer (or: pipx install service-ple)
-sudo "$(command -v service-ple-install)" agent --table /xfs/ple-fp8.safetensors   # same options as deploy/install.sh
-pip install vllm-service-ple                                                   # in the vLLM environment: plugin + client library
+uv tool install service-ple                                                    # server, proxy, installer (or: pipx install service-ple)
+sudo "$(command -v service-ple-install)" proxy --table /xfs/ple-fp8.safetensors   # same options as deploy/install.sh
+pip install service-ple-connector-vllm                                                   # in the vLLM environment: plugin + client library
 ```
-The engine then uses `unix:/run/service-ple/agente.sock` (mode 2) or `HOST:18460` (straight to a server). The client waits up to 30 s for
-the local agent (`SERVICE_PLE_ESPERA_LOCAL_MS`) and 2 s for a server (`SERVICE_PLE_ESPERA_MS`); only one agent per table runs on a machine.
+The engine then uses `unix:/run/service-ple/proxy.sock` (mode 2) or `HOST:18460` (straight to a server). The client waits up to 30 s for
+the local proxy (`SERVICE_PLE_ESPERA_LOCAL_MS`) and 2 s for a server (`SERVICE_PLE_ESPERA_MS`); only one proxy per table runs on a machine.
 Each run compares what is installed with what it would install, replaces only what differs (atomically), restarts only what uses a
 changed file, and prints what changed; a second run prints `no changes`. `-n` is a dry run, `--no-restart` leaves restarts pending.
 
@@ -138,7 +138,7 @@ Built and tested (`tests/run.sh`, no warnings) on Ubuntu 22.04 (GCC 11.4), Ubunt
 ## Status
 
 **Experimental.** Tested with Qwen3.8 / Swift Flash-Next in vLLM 0.31 (EXL3 checkpoints, TP 1/2 + EP, RTX 3090, L40S, RTX PRO 6000) and
-Qwen4-35B-A3B in vLLM main (BF16 and GPTQ W4A16 checkpoints, L40S, RTX PRO 6000; central server); mode 2.1 (agent on XFS) serves one production engine.
+Qwen4-35B-A3B in vLLM main (BF16 and GPTQ W4A16 checkpoints, L40S, RTX PRO 6000; central server); mode 2.1 (proxy on XFS) serves one production engine.
 Tables: fp8 e4m3 shards with one bf16 scale (Flash-Next), or bf16 shards without a scale (Qwen4 checkpoints, which keep the PLE
 shards inside the model files: gather them into one safetensors file for the server). Mixed shard dtypes are rejected.
 Code comments and the measurement reports in `docs/` are mostly in Spanish.

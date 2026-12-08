@@ -1,4 +1,4 @@
-// service-ple: lecturas al azar de 4 KB alineadas (lo que cuesta cada fila que el agente sin servidor lee del disco).
+// service-ple: lecturas al azar de 4 KB alineadas (lo que cuesta cada fila que el proxy sin servidor lee del disco).
 // Uso: service-ple-lecturas fichero hilos segundos [directo 0/1]
 // Salida: lecturas/s. Referencia en dcc-gr6 (NVMe): XFS 426.000, ZFS con recordsize 4K 95.000, ZFS con 1 MB unas 3.000.
 #include <fcntl.h>

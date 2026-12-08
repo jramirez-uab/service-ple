@@ -1,4 +1,4 @@
-# service-ple: Flash-Next / Engram-style PLE tables served over the network (server + per-machine agent + client library)
+# service-ple: Flash-Next / Engram-style PLE tables served over the network (server + per-machine proxy + client library)
 cmake_minimum_required(VERSION 3.22)
 project(service-ple LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
@@ -23,26 +23,26 @@ add_library(serviceple SHARED lib/cliente.cpp)
 target_include_directories(serviceple PUBLIC lib)
 target_link_libraries(serviceple PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 
-# Python wheels (scikit-build-core). SPLE_WHEEL=plugin (pyproject.toml at the root): only the client library, inside the vllm_service_ple
-# package. SPLE_WHEEL=servicios (packaging/service-ple): the server, the agent and the installer as commands (see the end of this file).
+# Python wheels (scikit-build-core). SPLE_WHEEL=plugin (pyproject.toml at the root): only the client library, inside the service_ple_connector_vllm
+# package. SPLE_WHEEL=servicios (packaging/service-ple): the server, the proxy and the installer as commands (see the end of this file).
 set(SPLE_WHEEL "plugin" CACHE STRING "which wheel scikit-build-core is building")
 if(SKBUILD AND SPLE_WHEEL STREQUAL "plugin")
-  install(TARGETS serviceple LIBRARY DESTINATION vllm_service_ple)
+  install(TARGETS serviceple LIBRARY DESTINATION service_ple_connector_vllm)
   return()
 endif()
 
 add_executable(service-ple-server server/main.cpp)
 target_link_libraries(service-ple-server PRIVATE sple_tabla Threads::Threads)
 
-add_executable(service-ple-agent agent/main.cpp lib/cliente.cpp)
-target_link_libraries(service-ple-agent PRIVATE sple_tabla Threads::Threads ${CMAKE_DL_LIBS})
+add_executable(service-ple-proxy proxy/main.cpp lib/cliente.cpp)
+target_link_libraries(service-ple-proxy PRIVATE sple_tabla Threads::Threads ${CMAKE_DL_LIBS})
 
 foreach(t prueba caidas perdidas robustez preferido)
   add_executable(service-ple-test-${t} tests/${t}.cpp lib/cliente.cpp)
   target_link_libraries(service-ple-test-${t} PRIVATE sple_tabla Threads::Threads ${CMAKE_DL_LIBS})
 endforeach()
 
-# measurement tools: load generator (any destination) and 4 KB random reads (the disk behind an agent without a server)
+# measurement tools: load generator (any destination) and 4 KB random reads (the disk behind a proxy without a server)
 add_executable(service-ple-carga bench/carga.cpp)
 target_link_libraries(service-ple-carga PRIVATE serviceple Threads::Threads)
 add_executable(service-ple-lecturas bench/lecturas.cpp)
@@ -50,9 +50,9 @@ target_link_libraries(service-ple-lecturas PRIVATE Threads::Threads)
 
 if(SKBUILD)
   # native executables in the environment's bin/ (wheel .data/scripts: no Python wrapper); the installer finds them next to itself
-  install(TARGETS service-ple-server service-ple-agent service-ple-lecturas RUNTIME DESTINATION ${SKBUILD_SCRIPTS_DIR})
+  install(TARGETS service-ple-server service-ple-proxy service-ple-lecturas RUNTIME DESTINATION ${SKBUILD_SCRIPTS_DIR})
   install(PROGRAMS deploy/install.sh DESTINATION ${SKBUILD_SCRIPTS_DIR} RENAME service-ple-install)
   return()
 endif()
 
-install(TARGETS service-ple-server service-ple-agent serviceple)
+install(TARGETS service-ple-server service-ple-proxy serviceple)

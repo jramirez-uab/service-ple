@@ -1,7 +1,7 @@
-# PyPI package "service-ple": the server, the agent and the installer as native commands (no Python code). The vLLM plugin is the other
-# package (vllm-service-ple, pyproject.toml at the repository root). Version: clients/vllm/pyproject.toml, the same for both.
+# PyPI package "service-ple": the server, the proxy and the installer as native commands (no Python code). The vLLM plugin is the other
+# package (service-ple-connector-vllm, pyproject.toml at the repository root). Version: clients/vllm/pyproject.toml, the same for both.
 #   uv tool install service-ple        # or: pipx install service-ple
-#   sudo "$(command -v service-ple-install)" agent --table /xfs/ple-fp8.safetensors
+#   sudo "$(command -v service-ple-install)" proxy --table /xfs/ple-fp8.safetensors
 [build-system]
 requires = ["scikit-build-core>=0.10"]
 build-backend = "scikit_build_core.build"
@@ -9,7 +9,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "service-ple"
 dynamic = ["version"]
-description = "service-ple server and agent (C++): the Flash-Next PLE table out of the inference engines, from a local file and/or a central server"
+description = "service-ple server and proxy (C++): the Flash-Next PLE table out of the inference engines, from a local file and/or a central server"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
@@ -34,7 +34,7 @@ cmake.source-dir = "../.."
 cmake.build-type = "Release"
 cmake.define.SPLE_WHEEL = "servicios"
 build-dir = "../../build/wheel-servicios"
-build.targets = ["service-ple-server", "service-ple-agent", "service-ple-lecturas"]
+build.targets = ["service-ple-server", "service-ple-proxy", "service-ple-lecturas"]
 wheel.packages = []
 wheel.py-api = "py3"
 
@@ -46,4 +46,4 @@ regex = '(?m)^version = "(?P<value>[^"]+)"'
 [tool.cibuildwheel]
 build = "cp312-manylinux_x86_64"
 manylinux-x86_64-image = "manylinux_2_28"
-test-command = "service-ple-agent --filas abc; test $? = 2 && service-ple-server --puerto abc; test $? = 2 && service-ple-install -h"
+test-command = "service-ple-proxy --filas abc; test $? = 2 && service-ple-server --puerto abc; test $? = 2 && service-ple-install -h"

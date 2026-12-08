@@ -1,4 +1,4 @@
-# PyPI: vllm-service-ple (wheel with libserviceple.so, and sdist) and service-ple (wheel with the server, the agent and the installer).
+# PyPI: vllm-service-ple (deprecated name, pure Python), service-ple-connector-vllm (wheel with libserviceple.so, and sdist) and service-ple (wheel with the server, the proxy and the installer).
 # A published GitHub release goes to PyPI; a manual run (Actions → pypi → Run workflow) goes to TestPyPI.
 # Trusted publishing (OIDC): no tokens in the repository; PyPI and TestPyPI must list this repository, this workflow file and the
 # environment ("pypi" / "testpypi") as a trusted publisher of the project.
@@ -11,7 +11,7 @@ on:
 
 jobs:
   wheel:
-    # "." = vllm-service-ple (plugin + client library); packaging/service-ple = service-ple (server, agent, installer)
+    # "." = service-ple-connector-vllm (plugin + client library); packaging/service-ple = service-ple (server, proxy, installer)
     strategy:
       matrix:
         package: [".", "packaging/service-ple"]
@@ -32,6 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: pipx run build --sdist
+      - run: pipx run build packaging/vllm-service-ple --outdir dist   # deprecated name: depends on the new package
       - uses: actions/upload-artifact@v4
         with:
           name: sdist

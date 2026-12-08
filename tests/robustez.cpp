@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);  // que se vea hasta dónde llega si algo revienta
   const std::string d = argv[1];
 
-  // 1) caché: un agente que murió a medio escribir deja un hueco con versión impar; al reutilizar la caché se vacía
+  // 1) caché: un proxy que murió a medio escribir deja un hueco con versión impar; al reutilizar la caché se vacía
   const uint64_t huella = 0x5eed00000000abcdull;
   {
     auto k = Cache::crear(huella, 160, 64);
@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
     auto k = Cache::crear(huella, 160, 64);
     uint8_t fila[160], leida[160];
     std::memset(fila, 9, sizeof fila);
-    comprobar(k.reutilizada(), "caché: reutilizada tras la caída del agente");
+    comprobar(k.reutilizada(), "caché: reutilizada tras la caída del proxy");
     k.escribir(5, fila);
     comprobar(k.leer(5, leida) && leida[0] == 9, "caché: el id 5 se vuelve a escribir y se lee (antes quedaba muerto o se leía a medias)");
   }
@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
   }
   ::unlink(ruta_cache(huella).c_str());
 
-  // 2b) el agente se reinicia con otro --filas mientras un motor tiene la caché abierta: el motor no puede caerse (antes, ftruncate del mismo
+  // 2b) el proxy se reinicia con otro --filas mientras un motor tiene la caché abierta: el motor no puede caerse (antes, ftruncate del mismo
   // fichero: con la caché más pequeña SIGBUS, con la más grande el motor indexaba con los conjuntos nuevos fuera de su mmap)
   for (uint64_t filas_nuevas : {uint64_t{16}, uint64_t{1} << 16}) {
     pid_t hijo = ::fork();
@@ -141,8 +141,8 @@ int main(int argc, char** argv) {
     int st = 0;
     ::waitpid(hijo, &st, 0);
     ::unlink(ruta_cache(huella).c_str());
-    comprobar(WIFEXITED(st) && WEXITSTATUS(st) == 0, filas_nuevas < 1024 ? "caché: el motor sigue vivo si el agente la recrea más pequeña"
-                                                                       : "caché: el motor sigue vivo si el agente la recrea más grande");
+    comprobar(WIFEXITED(st) && WEXITSTATUS(st) == 0, filas_nuevas < 1024 ? "caché: el motor sigue vivo si el proxy la recrea más pequeña"
+                                                                       : "caché: el motor sigue vivo si el proxy la recrea más grande");
   }
 
   // 3) cabecera safetensors dañada
@@ -151,7 +151,7 @@ int main(int argc, char** argv) {
   escribir_safetensors(t, "{" + escala + R"(, "x.shard_0.weight": {"dtype": "F8_E4M3", "shape": [1, 160], "data_offsets": [-1, 159]}})");
   comprobar(rechaza(t), "tabla: rechaza data_offsets negativos (antes desplazamiento enorme)");
   escribir_safetensors(t, "{" + escala + R"(, "x.shard_0.weight": {"dtype": "F8_E4M3", "shape": [0, 160], "data_offsets": [2, 2]}})");
-  comprobar(rechaza(t), "tabla: rechaza un trozo de 0 filas (antes división por cero en el agente)");
+  comprobar(rechaza(t), "tabla: rechaza un trozo de 0 filas (antes división por cero en el proxy)");
   escribir_safetensors(t, R"({"x.weight_scale": {"dtype": "BF16", "shape": [0], "data_offsets": [0, 0]}, "x.shard_0.weight": {"dtype": "F8_E4M3", "shape": [1, 160], "data_offsets": [2, 162]}})");
   comprobar(rechaza(t), "tabla: rechaza una escala que no ocupa 2 bytes (antes leía los 2 primeros bytes del trozo 0)");
   comprobar(formato("{:d} {:05d} {:u} {:x}", 42ll, 7, 3000000000ull, 255) == "42 00007 3000000000 ff", "formato: {:d}, {:05d} y {:u} (antes \"%dlld\")");

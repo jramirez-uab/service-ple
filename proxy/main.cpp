@@ -1,12 +1,12 @@
-// service-ple fase 2: agente local por máquina. Mantiene la caché compartida (/dev/shm/service-ple-<huella>) que leen directamente los
+// service-ple fase 2: proxy local por máquina. Mantiene la caché compartida (/dev/shm/service-ple-<huella>) que leen directamente los
 // motores, y atiende por un socket Unix, con el mismo protocolo que el servidor, las filas que les faltan: las pide al servidor (una sola
 // conexión por máquina), las guarda en la caché y las devuelve. Es el único que escribe en la caché.
 // Si se le da --fichero (el ple-fp8.safetensors local), es el respaldo cuando el servidor falla: tras --fallos-para-disco fallos de red
 // seguidos (10) pasa a leer las filas del disco (misma huella comprobada) y solo vuelve a probar la red cada --reintento-red s (30).
 // Antes de llegar al umbral, cada petición prueba primero la red y, si falla, se sirve del disco en el acto. Sin fichero, contesta con
 // error y el motor sigue con ceros.
-// Sin --servidor (solo --fichero): agente solo local, la caché compartida delante y el disco detrás, sin red.
-// Uso: service-ple-agent [--servidor host:puerto] [--socket /run/service-ple/agente.sock] [--filas 16777216] [--fichero ple-fp8.safetensors] [--hilos-disco 64] [--fallos-para-disco 10] [--reintento-red 30]
+// Sin --servidor (solo --fichero): proxy solo local, la caché compartida delante y el disco detrás, sin red.
+// Uso: service-ple-proxy [--servidor host:puerto] [--socket /run/service-ple/proxy.sock] [--filas 16777216] [--fichero ple-fp8.safetensors] [--hilos-disco 64] [--fallos-para-disco 10] [--reintento-red 30]
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
@@ -108,7 +108,7 @@ struct Disco {
   std::list<Peticion*> abiertas;  // con filas sin repartir; list: rotar y quitar no reservan memoria
   std::vector<std::jthread> grupo;
 
-  // huella_servidor = 0: sin servidor (agente solo local), se acepta la tabla del fichero
+  // huella_servidor = 0: sin servidor (proxy solo local), se acepta la tabla del fichero
   bool abrir(const std::string& fichero, uint64_t huella_servidor) {
     d = leer_cabecera(fichero);
     if (huella_servidor && d.huella() != huella_servidor)
@@ -127,7 +127,7 @@ struct Disco {
           "Pon la tabla en un sistema de ficheros con bloques de 4 KB (XFS o ext4)", fichero, st.st_blksize / 1024);
     else if (zfs)
       log("AVISO: {} está en ZFS: las lecturas al azar de 4 KB no pasan de unas 95.000/s (en dcc-gr6; XFS en el mismo NVMe, 426.000). "
-          "Para el agente sin servidor, mejor XFS o ext4", fichero);
+          "Para el proxy sin servidor, mejor XFS o ext4", fichero);
     for (int i = 0; i < hilos; ++i) grupo.emplace_back([this](std::stop_token st) { trabajar(st); });
     return true;
   }
@@ -183,9 +183,9 @@ struct Disco {
   }
 };
 
-struct Agente {
+struct Proxy {
   Disco disco;
-  std::string direccion;  // servidor configurado (vacío = agente solo local)
+  std::string direccion;  // servidor configurado (vacío = proxy solo local)
   // modo disco: tras `fallos_para_disco` fallos de red seguidos; mientras dura, la red solo se prueba cada `reintento_red`
   int fallos_para_disco = 10;
   std::chrono::seconds reintento_red{30};
@@ -307,7 +307,7 @@ struct Agente {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string servidor, socket_ruta = "/run/service-ple/agente.sock";
+  std::string servidor, socket_ruta = "/run/service-ple/proxy.sock";
   uint64_t filas = 16ull << 20;
   std::string fichero;
   int hilos_disco = 64, fallos_para_disco = 10, reintento_red = 30;
@@ -330,10 +330,10 @@ int main(int argc, char** argv) {
     else { std::fprintf(stderr, "uso: %s --servidor host:puerto [--socket ruta] [--filas N] [--fichero ple-fp8.safetensors] [--hilos-disco N]\n", argv[0]); return 2; }
   }
   if (servidor.empty() && fichero.empty()) { std::fprintf(stderr, "hace falta --servidor, --fichero o los dos\n"); return 2; }
-  ::setenv("SERVICE_PLE_DEGRADAR", "0", 1);  // el agente no se inventa filas: si el servidor falla, lo dice
+  ::setenv("SERVICE_PLE_DEGRADAR", "0", 1);  // el proxy no se inventa filas: si el servidor falla, lo dice
   std::signal(SIGPIPE, SIG_IGN);
   try {
-    Agente ag;
+    Proxy ag;
     ag.direccion = servidor;
     char err[512];
     if (!servidor.empty()) {
@@ -348,7 +348,7 @@ int main(int argc, char** argv) {
     } else {
       DescTabla d = leer_cabecera(fichero);
       ag.info = Info{d.filas, d.bytes_fila, d.escala_bf16, 0, d.huella()};
-      if (servidor.empty()) log("sin servidor configurado: agente solo local, tabla {} desde el disco", fichero);
+      if (servidor.empty()) log("sin servidor configurado: proxy solo local, tabla {} desde el disco", fichero);
       else log("servidor {} no disponible al arrancar ({}): se empieza solo con el disco", servidor, err);
     }
     ag.cache = Cache::crear(ag.info.huella, ag.info.bytes_fila, filas);
@@ -375,7 +375,7 @@ int main(int argc, char** argv) {
     if (::bind(s, reinterpret_cast<sockaddr*>(&dir), sizeof dir) != 0 || ::listen(s, 64) != 0)
       throw std::runtime_error("no se puede escuchar en " + socket_ruta + ": " + std::strerror(errno));
     ::chmod(socket_ruta.c_str(), 0660);
-    log("agente listo en {}", socket_ruta);
+    log("proxy listo en {}", socket_ruta);
 
     std::jthread informe([&](std::stop_token st) {
       auto& cab = ag.cache.cabecera();
@@ -403,9 +403,9 @@ int main(int argc, char** argv) {
       }
       try {
         std::thread([&ag, c] {
-          try { ag.atender(c); } catch (const std::exception& ex) { log("conexión local: error ({}); se cierra", ex.what()); ::close(c); }  // no tirar el agente
+          try { ag.atender(c); } catch (const std::exception& ex) { log("conexión local: error ({}); se cierra", ex.what()); ::close(c); }  // no tirar el proxy
         }).detach();
-      } catch (const std::exception& ex) {  // sin hilos (system_error) o sin memoria: se rechaza esta conexión, no se cae el agente
+      } catch (const std::exception& ex) {  // sin hilos (system_error) o sin memoria: se rechaza esta conexión, no se cae el proxy
         log("no se puede crear un hilo para una conexión local ({}); se cierra", ex.what());
         ::close(c);
         std::this_thread::sleep_for(std::chrono::milliseconds(100));

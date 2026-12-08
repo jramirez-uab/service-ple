@@ -1,5 +1,5 @@
 // service-ple fase 2: caché de filas en memoria compartida (/dev/shm/service-ple-<huella>), común a todos los motores de una máquina.
-// Asociativa por conjuntos (VIAS huecos por conjunto); expulsión CLOCK (bit de uso que ponen los lectores); un escritor (el agente) y
+// Asociativa por conjuntos (VIAS huecos por conjunto); expulsión CLOCK (bit de uso que ponen los lectores); un escritor (el proxy) y
 // muchos lectores (los motores) sin cerrojos: cada hueco lleva un contador de versión (seqlock). Una fila nunca cambia de valor (tabla de
 // solo lectura), así que no hay problema de coherencia: como mucho, un lector ve el hueco a medio escribir y lo trata como fallo.
 #pragma once
@@ -27,12 +27,12 @@ inline constexpr uint32_t VIAS = 8;
 inline constexpr uint32_t MAX_BYTES_FILA = 1u << 16;  // Flash-Next: 160 B (FP8); Qwen4: 4 KB (BF16 × 2048)
 
 struct alignas(64) CabeceraCache {
-  alignas(8) uint64_t magia;  // se accede con std::atomic_ref: la escribe el agente al final, la leen los motores
+  alignas(8) uint64_t magia;  // se accede con std::atomic_ref: la escribe el proxy al final, la leen los motores
   uint64_t huella;      // tabla a la que pertenecen las filas
   uint64_t conjuntos;   // potencia de 2
   uint32_t bytes_fila;
   uint32_t vias;
-  std::atomic<uint64_t> aciertos, fallos, insertadas;  // contadores (los suman los clientes y el agente)
+  std::atomic<uint64_t> aciertos, fallos, insertadas;  // contadores (los suman los clientes y el proxy)
 };
 
 // Hueco = esta cabecera + la fila (bytes_fila redondeado a 16). Conjunto = VIAS huecos + 64 B con la manecilla de CLOCK.
@@ -50,7 +50,7 @@ inline constexpr size_t COLA_CONJUNTO = 64;  // manecilla (uint32 atómico) + re
 inline size_t bytes_hueco(uint32_t bytes_fila) { return sizeof(Hueco) + ((static_cast<size_t>(bytes_fila) + 15) & ~size_t{15}); }
 inline size_t bytes_conjunto(uint32_t bytes_fila) { return VIAS * bytes_hueco(bytes_fila) + COLA_CONJUNTO; }
 
-// SERVICE_PLE_DIR_CACHE: otro directorio (p. ej. para medir con un agente aparte sin tocar la caché del agente de la máquina); por defecto /dev/shm
+// SERVICE_PLE_DIR_CACHE: otro directorio (p. ej. para medir con un proxy aparte sin tocar la caché del proxy de la máquina); por defecto /dev/shm
 inline std::string ruta_cache(uint64_t huella) {
   const char* d = std::getenv("SERVICE_PLE_DIR_CACHE");
   return formato("{}/service-ple-{:016x}", d && *d ? d : "/dev/shm", huella);
@@ -58,21 +58,21 @@ inline std::string ruta_cache(uint64_t huella) {
 
 class Cache {
  public:
-  // crear (agente): conjuntos = filas / VIAS redondeado a potencia de 2
+  // crear (proxy): conjuntos = filas / VIAS redondeado a potencia de 2
   static Cache crear(uint64_t huella, uint32_t bytes_fila, uint64_t filas) {
     if (bytes_fila == 0 || bytes_fila > MAX_BYTES_FILA) throw std::runtime_error("filas demasiado anchas para la caché");
     if (filas > (uint64_t{1} << 36)) throw std::runtime_error("caché demasiado grande");  // y el bucle de abajo no puede desbordar
     uint64_t c = 1;
     while (c * VIAS < filas) c <<= 1;
     std::string ruta = ruta_cache(huella);
-    // un solo agente por caché: un segundo la sustituiría (otro --filas; los motores se irían a una caché sin escritor) o escribiría a la
-    // vez que el primero (mismo tamaño; el seqlock admite un solo escritor). El cerrojo dura lo que el agente (lo suelta el núcleo al morir)
+    // un solo proxy por caché: un segundo la sustituiría (otro --filas; los motores se irían a una caché sin escritor) o escribiría a la
+    // vez que el primero (mismo tamaño; el seqlock admite un solo escritor). El cerrojo dura lo que el proxy (lo suelta el núcleo al morir)
     int cerrojo = ::open((ruta + ".cerrojo").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0660);
     if (cerrojo < 0) throw std::runtime_error("no se puede crear " + ruta + ".cerrojo");
     if (::flock(cerrojo, LOCK_EX | LOCK_NB) != 0) {
       const int e = errno;
       ::close(cerrojo);
-      throw std::runtime_error(e == EWOULDBLOCK ? "otro agente usa ya la caché de esta tabla en esta máquina (" + ruta + ")" : "flock " + ruta + ".cerrojo");
+      throw std::runtime_error(e == EWOULDBLOCK ? "otro proxy usa ya la caché de esta tabla en esta máquina (" + ruta + ")" : "flock " + ruta + ".cerrojo");
     }
     struct Guarda { int& fd; ~Guarda() { if (fd >= 0) ::close(fd); } } guarda{cerrojo};  // si algo de abajo lanza, se suelta
     size_t tam = sizeof(CabeceraCache) + c * bytes_conjunto(bytes_fila);
@@ -99,7 +99,7 @@ class Cache {
       std::atomic_ref<uint64_t>(cab->magia).store(MAGIA_CACHE, std::memory_order_release);  // la última: un motor no ve una cabecera a medias
       k.reutilizada_ = false;
     } else {
-      // un agente anterior que murió a medio escribir deja huecos con versión impar: los lectores los saltarían siempre y el escritor,
+      // un proxy anterior que murió a medio escribir deja huecos con versión impar: los lectores los saltarían siempre y el escritor,
       // al reutilizarlos, pondría la versión en par mientras escribe. Se vacían (aquí no hay otro escritor).
       for (uint64_t i = 0; i < c; ++i)
         for (uint32_t w = 0; w < VIAS; ++w) {
@@ -153,7 +153,7 @@ class Cache {
   bool reutilizada() const { return reutilizada_; }
   uint64_t capacidad() const { return conjuntos_ * VIAS; }
   uint32_t bytes_fila() const { return bf_; }
-  // el fichero de /dev/shm sigue siendo este (el agente no lo ha sustituido por otro de distinto tamaño)
+  // el fichero de /dev/shm sigue siendo este (el proxy no lo ha sustituido por otro de distinto tamaño)
   bool vigente() const {
     struct stat st{};
     return ::stat(ruta_cache(huella_).c_str(), &st) == 0 && st.st_ino == ino_;
@@ -220,7 +220,7 @@ class Cache {
     conjuntos_ = conjuntos; bf_ = bytes_fila; sh_ = bytes_hueco(bytes_fila); sc_ = bytes_conjunto(bytes_fila);
   }
   std::atomic<uint32_t>& mano_de(uint64_t c) const { return *reinterpret_cast<std::atomic<uint32_t>*>(conj_ + c * sc_ + VIAS * sh_); }
-  // id lo escribe el agente mientras los motores lo leen: atómico (relajado; el orden lo da la versión)
+  // id lo escribe el proxy mientras los motores lo leen: atómico (relajado; el orden lo da la versión)
   static uint64_t id_de(Hueco& h) { return std::atomic_ref<uint64_t>(h.id).load(std::memory_order_relaxed); }
   void cerrar() { if (base_) ::munmap(base_, tam_); base_ = nullptr; if (cerrojo_ >= 0) ::close(cerrojo_); cerrojo_ = -1; }
   uint64_t conjunto(uint64_t id) const { return (id * 0x9E3779B97F4A7C15ull >> 20) & (conjuntos_ - 1); }
@@ -234,7 +234,7 @@ class Cache {
   size_t sh_ = 0, sc_ = 0;  // bytes de un hueco y de un conjunto
   uint32_t bf_ = 0;
   ino_t ino_ = 0;
-  int cerrojo_ = -1;  // solo en la del agente (crear)
+  int cerrojo_ = -1;  // solo en la del proxy (crear)
 };
 
 }  // namespace sple

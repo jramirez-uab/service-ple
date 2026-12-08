@@ -1,5 +1,5 @@
-// El motor arranca antes que el agente (conecta al servidor de respaldo) y tiene que pasarse al agente cuando aparece: si no, sus filas nunca
-// llenan la caché de la máquina. Pide filas durante N s; al final, las filas que el agente metió en la caché tienen que ser > 0.
+// El motor arranca antes que el proxy (conecta al servidor de respaldo) y tiene que pasarse al proxy cuando aparece: si no, sus filas nunca
+// llenan la caché de la máquina. Pide filas durante N s; al final, las filas que el proxy metió en la caché tienen que ser > 0.
 // Uso: service-ple-test-preferido "unix:/ruta;host:puerto" segundos
 #include <chrono>
 #include <cstdio>
@@ -32,6 +32,6 @@ int main(int, char** a) {
   sple_cerrar(h);
   sple::Cache c;
   uint64_t ins = sple::Cache::abrir(huella, c) ? c.cabecera().insertadas.load() : 0;
-  std::printf("filas insertadas por el agente: %llu\nRESULTADO: %s\n", static_cast<unsigned long long>(ins), ins ? "OK" : "FALLO");
+  std::printf("filas insertadas por el proxy: %llu\nRESULTADO: %s\n", static_cast<unsigned long long>(ins), ins ? "OK" : "FALLO");
   return ins ? 0 : 1;
 }

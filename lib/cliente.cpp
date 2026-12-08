@@ -3,7 +3,7 @@
 // Las posiciones fuera de rango se rellenan con ceros (así funciona el reparto por vocabulario con TP: cada rango tiene un dueño).
 // Robustez (2026-10-15): si el servidor no responde, el paso sigue con ceros (perder hasta un 5 % de filas sube la NLL un 0,1 %; sin PLE,
 // un 3 %), reconecta solo y avisa en stderr al caer, cada minuto mientras dura y al volver. Variables: SERVICE_PLE_ESPERA_MS (espera máxima
-// de una respuesta del servidor, 2000), SERVICE_PLE_ESPERA_LOCAL_MS (la del agente local, 30000: lee del disco las filas que no tiene, y una
+// de una respuesta del servidor, 2000), SERVICE_PLE_ESPERA_LOCAL_MS (la del proxy local, 30000: lee del disco las filas que no tiene, y una
 // petición grande con un disco lento pasa de 2 s; con 2 s esas filas iban con ceros), SERVICE_PLE_CONEXION_MS (espera máxima al conectar,
 // 300), SERVICE_PLE_DEGRADAR=0 (fallar en vez de ceros).
 #include <dlfcn.h>
@@ -63,10 +63,10 @@ void aviso(const std::string& m) {
 }
 
 struct Conexion {
-  std::vector<std::string> destinos;  // en orden de preferencia: "unix:/ruta" (agente local) o "host:puerto" (servidor)
+  std::vector<std::string> destinos;  // en orden de preferencia: "unix:/ruta" (proxy local) o "host:puerto" (servidor)
   std::string host, puerto;           // destino en uso (para los avisos)
   int fd = -1;
-  Cache cache;                        // caché compartida del agente local, si existe para esta tabla
+  Cache cache;                        // caché compartida del proxy local, si existe para esta tabla
   std::vector<uint32_t> faltan;
   std::vector<size_t> pos_faltan;
   std::vector<uint8_t> recibidas;
@@ -88,9 +88,9 @@ struct Conexion {
   Reloj::time_point caido_desde{}, proximo_intento{}, ultimo_aviso{};
   uint64_t pasos_ceros = 0, filas_ceros = 0;
   bool agotado = false;  // el último fallo fue por tiempo (servidor colgado): no reintentar en el acto
-  Reloj::time_point proxima_cache{};      // sin caché del agente: se vuelve a buscar cada 30 s (el agente puede arrancar después que el motor)
+  Reloj::time_point proxima_cache{};      // sin caché del proxy: se vuelve a buscar cada 30 s (el proxy puede arrancar después que el motor)
   size_t usado = 0;                       // índice en destinos del que está en uso
-  Reloj::time_point proximo_preferido{};  // en un destino de respaldo: cada 30 s se prueba el primero (el agente puede haber vuelto)
+  Reloj::time_point proximo_preferido{};  // en un destino de respaldo: cada 30 s se prueba el primero (el proxy puede haber vuelto)
 
   ~Conexion() { cerrar(); }
   void cerrar() { if (fd >= 0) ::close(fd); fd = -1; }
@@ -103,7 +103,7 @@ struct Conexion {
       if (conectar_uno()) {
         usado = i;
         proximo_preferido = Reloj::now() + std::chrono::seconds(30);
-        if (!cache) abrir_cache();  // la del agente de esta máquina, si hay
+        if (!cache) abrir_cache();  // la del proxy de esta máquina, si hay
         return true;
       }
       errores += (errores.empty() ? "" : "; ") + error;
@@ -121,8 +121,8 @@ struct Conexion {
     return true;
   }
 
-  // en un destino de respaldo (p. ej. el servidor porque el agente no estaba al arrancar): volver al preferido en cuanto responda, sin
-  // soltar la conexión actual si no responde (si no, las filas que faltan nunca pasan por el agente ni llenan la caché de la máquina)
+  // en un destino de respaldo (p. ej. el servidor porque el proxy no estaba al arrancar): volver al preferido en cuanto responda, sin
+  // soltar la conexión actual si no responde (si no, las filas que faltan nunca pasan por el proxy ni llenan la caché de la máquina)
   void volver_al_preferido() {
     proximo_preferido = Reloj::now() + std::chrono::seconds(30);
     const int viejo = fd;
@@ -288,7 +288,7 @@ struct Conexion {
     Cabecera c{MAGIA, VERSION, OP_FILAS, static_cast<uint32_t>(q.size()), OK};
     Cabecera r{};
     if (!enviar(&c, sizeof c) || !enviar(q.data(), q.size() * sizeof(uint32_t)) || !recibir(&r, sizeof r) || !cabecera_valida(r)) return false;
-    if (r.estado == ERR_SIN_SERVIDOR) { error = "el agente local no tiene servidor ni disco para estas filas"; return false; }  // conexión sana
+    if (r.estado == ERR_SIN_SERVIDOR) { error = "el proxy local no tiene servidor ni disco para estas filas"; return false; }  // conexión sana
     if (r.estado != OK || r.n != q.size()) { error = "el servidor rechaza la petición (estado " + std::to_string(r.estado) + ")"; cerrar(); return false; }
     out.resize(q.size() * info.bytes_fila);
     return recibir(out.data(), out.size());
@@ -373,7 +373,7 @@ void* sple_abrir(const char* direccion, char* err, int errlen) {
 }
 
 static void* sple_abrir_impl(const char* direccion, char* err, int errlen) {
-  // "destino[;destino...]": cada destino es "unix:/ruta" (agente local) o "host:puerto" (servidor); se usan en ese orden
+  // "destino[;destino...]": cada destino es "unix:/ruta" (proxy local) o "host:puerto" (servidor); se usan en ese orden
   std::string d = direccion ? direccion : "";
   std::unique_ptr<Conexion> propia(new Conexion);  // se libera sola si algo lanza a medio camino
   auto* c = propia.get();
@@ -447,7 +447,7 @@ int sple_filas_impl(Conexion* c, const int64_t* ids, uint64_t n, int64_t lo, int
   std::ranges::sort(c->ids);
   c->ids.erase(std::unique(c->ids.begin(), c->ids.end()), c->ids.end());
   if (c->usado > 0 && c->fd >= 0 && Reloj::now() >= c->proximo_preferido) c->volver_al_preferido();
-  if (Reloj::now() >= c->proxima_cache) {  // cada 30 s: aparece la caché del agente, o el agente la ha recreado con otro tamaño
+  if (Reloj::now() >= c->proxima_cache) {  // cada 30 s: aparece la caché del proxy, o el proxy la ha recreado con otro tamaño
     if (c->cache && !c->cache.vigente()) c->cache = Cache{};
     if (!c->cache) c->abrir_cache(); else c->proxima_cache = Reloj::now() + std::chrono::seconds(30);
   }
@@ -462,13 +462,13 @@ int sple_filas_impl(Conexion* c, const int64_t* ids, uint64_t n, int64_t lo, int
       c->cache.cabecera().aciertos.fetch_add(c->ids.size() - c->faltan.size(), std::memory_order_relaxed);
       c->cache.cabecera().fallos.fetch_add(c->faltan.size(), std::memory_order_relaxed);
     }
-    // 2) lo que falta, al agente o al servidor
+    // 2) lo que falta, al proxy o al servidor
     if (!c->faltan.empty()) {
       c->agotado = false;
       bool ok = c->fd >= 0 && c->pedir(c->faltan, c->recibidas);
       if (!ok && c->agotado) c->proximo_intento = Reloj::now() + std::chrono::seconds(5);
       // reconexión: enseguida si la conexión se acaba de romper (p. ej. el servidor se reinició); si está caído, cada 5 s
-      // (si la conexión sigue abierta, el fallo es del agente sin origen: no se reconecta, el paso va con ceros)
+      // (si la conexión sigue abierta, el fallo es del proxy sin origen: no se reconecta, el paso va con ceros)
       if (!ok && c->fd < 0 && Reloj::now() >= c->proximo_intento) {
         ok = c->conectar() && c->pedir(c->faltan, c->recibidas);
         if (!ok) c->proximo_intento = Reloj::now() + std::chrono::seconds(5);
