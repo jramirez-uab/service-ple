@@ -53,7 +53,11 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      # skip-existing: a re-run uploads only what is missing (PyPI allows one pending trusted publisher per workflow, so a new
+      # project may only get its publisher after the previous new one exists; then this job is re-run)
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
 
   testpypi:
     if: github.event_name == 'workflow_dispatch'
