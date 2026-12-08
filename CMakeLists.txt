@@ -23,11 +23,12 @@ add_library(serviceple SHARED lib/cliente.cpp)
 target_include_directories(serviceple PUBLIC lib)
 target_link_libraries(serviceple PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 
-# Python wheels (scikit-build-core). SPLE_WHEEL=plugin (pyproject.toml at the root): only the client library, inside the service_ple_connector_vllm
-# package. SPLE_WHEEL=servicios (packaging/service-ple): the server, the proxy and the installer as commands (see the end of this file).
-set(SPLE_WHEEL "plugin" CACHE STRING "which wheel scikit-build-core is building")
-if(SKBUILD AND SPLE_WHEEL STREQUAL "plugin")
-  install(TARGETS serviceple LIBRARY DESTINATION service_ple_connector_vllm)
+# Python wheels (scikit-build-core). SPLE_WHEEL=connector (pyproject.toml at the root): only the client library and its header, inside the
+# service_ple_connector package. SPLE_WHEEL=servicios (packaging/service-ple): the server, the proxy and the installer as commands (see the end).
+set(SPLE_WHEEL "connector" CACHE STRING "which wheel scikit-build-core is building")
+if(SKBUILD AND SPLE_WHEEL STREQUAL "connector")
+  install(TARGETS serviceple LIBRARY DESTINATION service_ple_connector)
+  install(FILES lib/serviceple.h DESTINATION service_ple_connector/include)
   return()
 endif()
 

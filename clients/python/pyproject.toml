@@ -1,0 +1,17 @@
+# Local install of the connector core (deploy/install.sh plugin copies libserviceple.so and serviceple.h in first). The PyPI wheel is
+# built from the pyproject.toml at the repository root. This file is the single version source of every package in the repository.
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "service-ple-connector"
+version = "0.4.0"
+description = "service-ple connector core: client library (C ABI), header and ctypes loader shared by the engine adapters"
+requires-python = ">=3.10"
+
+[project.optional-dependencies]
+vllm = ["service-ple-connector-vllm==0.4.0"]
+
+[tool.setuptools.package-data]
+service_ple_connector = ["libserviceple.so", "include/serviceple.h"]

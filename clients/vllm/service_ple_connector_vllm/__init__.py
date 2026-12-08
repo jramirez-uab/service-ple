@@ -2,7 +2,7 @@
 
 A vLLM general plugin (entry point `vllm.general_plugins`). Inert unless the server is started with
 `--additional-config '{"service_ple": "unix:/run/service-ple/proxy.sock;HOST:18460"}'` (local proxy first, then the server).
-The network code is the C++ library libserviceple.so (next to this file, or SERVICE_PLE_LIB).
+The network code is the C++ library libserviceple.so, from the core package service-ple-connector (or SERVICE_PLE_LIB).
 """
 
 

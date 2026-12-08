@@ -1,3 +1,5 @@
+# vLLM adapter of the service-ple connector: pure Python; the client library comes from the core package (service-ple-connector).
+# Built as is for PyPI and for deploy/install.sh plugin. Version: the same as clients/python/pyproject.toml (tests/versions.sh checks it).
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
@@ -6,10 +8,25 @@ build-backend = "setuptools.build_meta"
 name = "service-ple-connector-vllm"
 version = "0.4.0"
 description = "vLLM plugin: keeps the Flash-Next PLE table out of the vLLM process (per-machine proxy with a shared cache, local file and/or central server)"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Jorge Ramírez Espejo" }]
 requires-python = ">=3.10"
+dependencies = ["service-ple-connector==0.4.0"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/jramirez-uab/service-ple"
+Issues = "https://github.com/jramirez-uab/service-ple/issues"
 
 [project.entry-points."vllm.general_plugins"]
 service_ple = "service_ple_connector_vllm:register"
 
-[tool.setuptools.package-data]
-service_ple_connector_vllm = ["libserviceple.so"]
+[tool.setuptools]
+packages = ["service_ple_connector_vllm"]

@@ -1,4 +1,4 @@
-# Old name of the vLLM connector, kept for one more version: it only installs service-ple-connector-vllm (same version) and warns.
+# Old name of the vLLM connector, kept for one more version: it only installs service-ple-connector[vllm] (same version) and warns.
 # It has no vLLM entry point of its own, so the plugin is registered once, by the new package.
 [build-system]
 requires = ["setuptools>=68"]
@@ -12,7 +12,7 @@ readme = "README.md"
 license = "Apache-2.0"
 authors = [{ name = "Jorge Ramírez Espejo" }]
 requires-python = ">=3.10"
-dependencies = ["service-ple-connector-vllm==0.4.0"]
+dependencies = ["service-ple-connector[vllm]==0.4.0"]
 classifiers = ["Development Status :: 7 - Inactive"]
 
 [project.urls]

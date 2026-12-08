@@ -1,5 +1,5 @@
-# PyPI package "service-ple": the server, the proxy and the installer as native commands (no Python code). The vLLM plugin is the other
-# package (service-ple-connector-vllm, pyproject.toml at the repository root). Version: clients/vllm/pyproject.toml, the same for both.
+# PyPI package "service-ple": the server, the proxy and the installer as native commands (no Python code). The engine connectors are the other
+# package (service-ple-connector, pyproject.toml at the repository root, plus its engine adapters). Version: clients/python/pyproject.toml.
 #   uv tool install service-ple        # or: pipx install service-ple
 #   sudo "$(command -v service-ple-install)" proxy --table /xfs/ple-fp8.safetensors
 [build-system]
@@ -40,7 +40,7 @@ wheel.py-api = "py3"
 
 [tool.scikit-build.metadata.version]
 provider = "scikit_build_core.metadata.regex"
-input = "../../clients/vllm/pyproject.toml"
+input = "../../clients/python/pyproject.toml"
 regex = '(?m)^version = "(?P<value>[^"]+)"'
 
 [tool.cibuildwheel]

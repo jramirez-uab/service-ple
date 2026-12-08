@@ -33,7 +33,8 @@ pinned allocator: **64 GiB of RAM per server instance**, on every machine that r
 | `service-ple-server` | Loads the table once into RAM (1 GiB pages when available) and returns rows over TCP. No GPU, no fp8 hardware: it only copies bytes. An old 64 GB machine is enough. |
 | `service-ple-proxy` | One per machine, shared by every engine on it. Keeps a cache of hot rows in shared memory (set-associative, CLOCK eviction, seqlock per slot) that engines read without locks; asks the server for misses; falls back to the local table file after N consecutive network failures, or works disk-only without a server. |
 | `libserviceple.so` | Client library with a C ABI. Requests unique sorted ids, scatters rows, fills zeros outside the rank's vocabulary range (exact under tensor parallelism). Degrades to zeros if nothing answers, reconnects on its own, warns in stderr. `sple_encolar` enqueues the fetch as a CUDA **host node** (`cuLaunchHostFunc`), so it works inside captured CUDA graphs. |
-| `clients/vllm` | vLLM general plugin (`service-ple-connector-vllm`). Enabled per server with `--additional-config '{"service_ple": "unix:/run/service-ple/proxy.sock;HOST:18460"}'`; inert otherwise. Skips loading the table file, allocates a 1-row placeholder, checks the server's table fingerprint and scale. |
+| `clients/python` | Connector core (`service-ple-connector`): ships `libserviceple.so`, its header `serviceple.h` and a ctypes loader; engine adapters are extras (`service-ple-connector[vllm]`). |
+| `clients/vllm` | vLLM adapter, a general plugin (`service-ple-connector-vllm`, pure Python, depends on the core). Enabled per server with `--additional-config '{"service_ple": "unix:/run/service-ple/proxy.sock;HOST:18460"}'`; inert otherwise. Skips loading the table file, allocates a 1-row placeholder, checks the server's table fingerprint and scale. |
 
 ## Measured: proxy on the local file (mode 2.1, 2026-10-16)
 
@@ -98,7 +99,7 @@ Without building, from PyPI (x86-64 Linux, glibc ≥ 2.24):
 ```
 uv tool install service-ple                                                    # server, proxy, installer (or: pipx install service-ple)
 sudo "$(command -v service-ple-install)" proxy --table /xfs/ple-fp8.safetensors   # same options as deploy/install.sh
-pip install service-ple-connector-vllm                                                   # in the vLLM environment: plugin + client library
+pip install "service-ple-connector[vllm]"                                               # in the vLLM environment: core (client library) + vLLM adapter
 ```
 The engine then uses `unix:/run/service-ple/proxy.sock` (mode 2) or `HOST:18460` (straight to a server). The client waits up to 30 s for
 the local proxy (`SERVICE_PLE_ESPERA_LOCAL_MS`) and 2 s for a server (`SERVICE_PLE_ESPERA_MS`); only one proxy per table runs on a machine.

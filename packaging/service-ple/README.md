@@ -17,5 +17,5 @@ sudo "$(command -v service-ple-install)" proxy --server HOST:18460 --table /xfs/
 sudo "$(command -v service-ple-install)" server --table /path/ple-fp8.safetensors --allow "ENGINE_HOST_1 ENGINE_HOST_2"
 ```
 
-The vLLM side is the `service-ple-connector-vllm` package (`pip install service-ple-connector-vllm` in the vLLM 0.31 environment). Design, measurements and
+The engine side is the `service-ple-connector` package with one extra per engine (`pip install "service-ple-connector[vllm]"` in the vLLM environment). Design, measurements and
 source: https://github.com/jramirez-uab/service-ple

@@ -151,7 +151,7 @@ E
     build
     bin=0 unit=0
     put_file "$BUILD/service-ple-proxy" /usr/local/bin/service-ple-proxy 755 && bin=1
-    # the client library for C++ engines (vLLM gets its own copy from the service-ple-connector-vllm package); not in the PyPI package
+    # the client library for C++ engines (Python engines get it from the service-ple-connector package); not in the PyPI package
     if [ -z "$PREBUILT" ]; then
       [ -f "$BUILD/libserviceple.so" ] || { echo "proxy: $BUILD/libserviceple.so was not built" >&2; exit 1; }
       put_file "$BUILD/libserviceple.so" /usr/local/lib/libserviceple.so 644 || true
@@ -190,27 +190,29 @@ E
     ;;
   plugin)
     [ -n "$PY" ] || { echo "plugin: --python is required" >&2; exit 2; }
-    [ -z "$PREBUILT" ] || { echo "plugin: from PyPI, run: $PY -m pip install service-ple-connector-vllm (or uv pip install --python $PY service-ple-connector-vllm)" >&2; exit 2; }
+    [ -z "$PREBUILT" ] || { echo "plugin: from PyPI, run: $PY -m pip install 'service-ple-connector[vllm]' (or uv pip install --python $PY 'service-ple-connector[vllm]')" >&2; exit 2; }
     build
     site=$("$PY" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
-    # the package (with the library inside) is installed only if its content hash differs from the installed one
+    # the core (with the library and header inside) and the vLLM adapter are installed only if their content hash differs from the installed one
     stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT
-    cp -r "$SRC/clients/vllm/." "$stage/"; rm -rf "$stage"/service_ple_connector_vllm/__pycache__
-    cp "$BUILD/libserviceple.so" "$stage/service_ple_connector_vllm/"
+    cp -r "$SRC/clients/python" "$stage/core"; cp -r "$SRC/clients/vllm" "$stage/vllm"
+    rm -rf "$stage"/*/*/__pycache__ "$stage"/*/build "$stage"/*/*.egg-info
+    cp "$BUILD/libserviceple.so" "$stage/core/service_ple_connector/"
+    mkdir -p "$stage/core/service_ple_connector/include"; cp "$SRC/lib/serviceple.h" "$stage/core/service_ple_connector/include/"
     want=$(cd "$stage" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
     have=$(cat "$ROOT$site/service_ple_connector_vllm/.content-hash" 2>/dev/null || true)
     if [ "$want" != "$have" ]; then
       if [ $DRY = 0 ]; then
         if "$PY" -m pip --version >/dev/null 2>&1; then
-          "$PY" -m pip install -q --no-deps --no-build-isolation ${ROOT:+--root "$ROOT"} "$stage"
+          "$PY" -m pip install -q --no-deps --no-build-isolation ${ROOT:+--root "$ROOT"} "$stage/core" "$stage/vllm"
         elif command -v uv >/dev/null && [ -z "$ROOT" ]; then   # venv made with uv: no pip inside
-          uv pip install -q --python "$PY" --no-deps --reinstall "$stage"
+          uv pip install -q --python "$PY" --no-deps --reinstall "$stage/core" "$stage/vllm"
         else
           echo "plugin: $PY has no pip (and uv is missing, or ROOT is set)" >&2; exit 1
         fi
         echo "$want" > "$ROOT$site/service_ple_connector_vllm/.content-hash"   # marker of what is installed (pip does not copy it)
       fi
-      note "plugin service-ple-connector-vllm in $site ($want)"
+      note "plugin service-ple-connector + service-ple-connector-vllm in $site ($want)"
     fi
     ;;
   *) usage ;;

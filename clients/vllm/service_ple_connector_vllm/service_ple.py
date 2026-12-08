@@ -9,7 +9,8 @@ When present:
   the TP all-reduce of raw FP8 bytes stays exact), and rows pinned host→GPU. The network wait overlaps the previous layer;
   Python never blocks. Errors inside the host node write zeros and are raised on the next lookup;
 - the global scale comes from the server, which is checked against the local safetensors header when the file exists.
-The network code is the C++ library `libserviceple.so` (C ABI, loaded with ctypes): `SERVICE_PLE_LIB` or next to this file.
+The network code is the C++ library `libserviceple.so` (C ABI), shipped and loaded by the core package `service-ple-connector`
+(`SERVICE_PLE_LIB` overrides the path).
 """
 import ctypes
 import json
@@ -31,20 +32,9 @@ def _direccion():
 
 
 def _lib():
-    if "lib" not in _ESTADO:
-        ruta = os.environ.get("SERVICE_PLE_LIB") or os.path.join(os.path.dirname(__file__), "libserviceple.so")
-        lib = ctypes.CDLL(ruta)
-        lib.sple_abrir.restype = ctypes.c_void_p
-        lib.sple_abrir.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
-        lib.sple_info.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p] * 4
-        lib.sple_filas.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int64, ctypes.c_int64,
-                                   ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
-        lib.sple_encolar.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int64, ctypes.c_int64,
-                                     ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
-        lib.sple_errores.restype = ctypes.c_uint64
-        lib.sple_errores.argtypes = [ctypes.c_char_p, ctypes.c_int]
-        _ESTADO["lib"] = lib
-    return _ESTADO["lib"]
+    # libserviceple.so and its ctypes types come from the core package (service-ple-connector); SERVICE_PLE_LIB still overrides the path
+    from service_ple_connector import load
+    return load()
 
 
 def _conexion():

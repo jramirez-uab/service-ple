@@ -12,7 +12,7 @@ Independent of the checkpoint format (EXL3, FP8, NVFP4): it hooks `Qwen4ExpPLEPi
 internals (`_lookup`, the weight-file list, the FP8 scale check), so it is tied to that vLLM version.
 
 ```
-pip install service-ple-connector-vllm                       # in the vLLM environment; includes the client library (libserviceple.so)
+pip install "service-ple-connector[vllm]"                   # in the vLLM environment; the core brings the client library (libserviceple.so)
 vllm serve MODEL ... --additional-config '{"service_ple": "unix:/run/service-ple/proxy.sock"}'   # local proxy
 vllm serve MODEL ... --additional-config '{"service_ple": "SERVER_HOST:18460"}'                    # central server
 ```

@@ -6,6 +6,8 @@
 // de una respuesta del servidor, 2000), SERVICE_PLE_ESPERA_LOCAL_MS (la del proxy local, 30000: lee del disco las filas que no tiene, y una
 // petición grande con un disco lento pasa de 2 s; con 2 s esas filas iban con ceros), SERVICE_PLE_CONEXION_MS (espera máxima al conectar,
 // 300), SERVICE_PLE_DEGRADAR=0 (fallar en vez de ceros).
+#include "serviceple.h"  // the C ABI: the compiler checks the definitions below against it
+
 #include <dlfcn.h>
 #include <netdb.h>
 #include <netinet/in.h>
