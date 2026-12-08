@@ -6,7 +6,8 @@ When present:
 - the table parameter is a 1-row pinned tensor expanded to the full shape (shape checks still hold);
 - `_lookup` queues three steps on the PLE prefetch stream, all CUDA-graph capturable: n-gram ids GPU→pinned host, a host node
   (`cuLaunchHostFunc`, in the C++ library) that asks the server for the rows of this rank's vocabulary range (zeros elsewhere, so
-  the TP all-reduce of raw FP8 bytes stays exact), and rows pinned host→GPU. The network wait overlaps the previous layer;
+  the TP all-reduce of raw FP8 bytes stays exact), and rows pinned host→GPU. The network wait overlaps the previous layer
+  (for Qwen4, whose only PLE layer is layer 2, that is just layer 0: the fetch mostly sits on the step's critical path);
   Python never blocks. Errors inside the host node write zeros and are raised on the next lookup;
 - the global scale comes from the server, which is checked against the local safetensors header when the file exists.
 The network code is the C++ library `libserviceple.so` (C ABI), shipped and loaded by the core package `service-ple-connector`

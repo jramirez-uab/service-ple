@@ -26,7 +26,9 @@ It never converts fp8: the engine's GPU dequantizes, as it already does with the
   owns a vocabulary range, so the engine's all-reduce of raw fp8 bytes stays exact.
 - `sple_encolar(stream, ...)`: the same, enqueued on a CUDA stream as a host node (`cuLaunchHostFunc`, driver API loaded at run time). vLLM
   captures the PLE lookup inside its CUDA graphs; the remote fetch becomes three capturable steps (ids GPU→pinned host, host node, rows
-  pinned host→GPU) on the PLE prefetch stream, so the network wait overlaps the previous layer and Python never blocks.
+  pinned host→GPU) on the PLE prefetch stream, so the network wait overlaps the previous layer and Python never blocks. With few PLE layers that overlap is small
+  (Qwen4: one PLE layer, so only layer 0), and misses for the new n-grams of each decode step cost one round trip per step
+  (A40, VM over 1 GbE: ~0.45 ms/step, +5 % decode-1 against a local table).
 - Failure handling: bounded waits (connect 300 ms, reply 2 s), immediate reconnect after a broken connection, then every 5 s; zeros meanwhile (the local file instead, with `file:`);
   warnings on stderr when it starts, every minute and when it recovers. `SERVICE_PLE_DEGRADAR=0` fails instead.
 - Reads the proxy's shared cache directly (no syscall on a hit) and asks only for the misses.
