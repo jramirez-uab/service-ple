@@ -43,3 +43,12 @@ kill $D $S2; wait $D $S2 2>/dev/null || true
 # a bad numeric option is a usage error (exit 2), not an abort
 r=0; $B/service-ple-server --fichero $T/t.safetensors --puerto abc 2>/dev/null || r=$?; a=0; $B/service-ple-agent --socket $T/x.sock --filas abc 2>/dev/null || a=$?
 [ $r = 2 ] && [ $a = 2 ] && echo "RESULTADO: OK" || echo "RESULTADO: FALLO (opciones: servidor $r, agente $a)"
+# agent with server and local file: the server dies mid-load; requests below the disk threshold are served from the file at once, so
+# no request fails or goes with zeros (before: about ten requests got an error and the engine ran those steps with zero rows)
+$B/service-ple-server --fichero $T/t.safetensors --puerto 18497 > $T/s3.log 2>&1 & S3=$!; sleep 1
+$B/service-ple-agent --servidor 127.0.0.1:18497 --socket $T/e.sock --filas 1024 --fichero $T/t.safetensors > $T/e.log 2>&1 & E=$!; sleep 2
+SERVICE_PLE_DEGRADAR=0 $B/service-ple-carga "unix:$T/e.sock" 1 256 6 > $T/corte.out 2>&1 & L=$!
+sleep 2; kill $S3; wait $S3 2>/dev/null || true; wait $L || true
+v=$($P --servidor "unix:$T/e.sock" | tail -1)
+grep -q "errores 0$" $T/corte.out && [ "$v" = "RESULTADO: OK" ] && echo "RESULTADO: OK" || echo "RESULTADO: FALLO (servidor caído con disco: $v; $(tail -1 $T/corte.out))"
+kill $E; wait $E 2>/dev/null || true

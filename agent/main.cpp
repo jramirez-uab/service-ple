@@ -3,7 +3,8 @@
 // conexión por máquina), las guarda en la caché y las devuelve. Es el único que escribe en la caché.
 // Si se le da --fichero (el ple-fp8.safetensors local), es el respaldo cuando el servidor falla: tras --fallos-para-disco fallos de red
 // seguidos (10) pasa a leer las filas del disco (misma huella comprobada) y solo vuelve a probar la red cada --reintento-red s (30).
-// Antes de llegar al umbral, o sin fichero, contesta con error y el motor sigue con ceros.
+// Antes de llegar al umbral, cada petición prueba primero la red y, si falla, se sirve del disco en el acto. Sin fichero, contesta con
+// error y el motor sigue con ceros.
 // Sin --servidor (solo --fichero): agente solo local, la caché compartida delante y el disco detrás, sin red.
 // Uso: service-ple-agent [--servidor host:puerto] [--socket /run/service-ple/agente.sock] [--filas 16777216] [--fichero ple-fp8.safetensors] [--hilos-disco 64] [--fallos-para-disco 10] [--reintento-red 30]
 #include <sys/socket.h>
@@ -246,7 +247,9 @@ struct Agente {
           log("{} fallos de red seguidos: se pasa al disco local ({}); la red se reintenta cada {} s", fallos_seguidos, disco.ruta, reintento_red.count());
         }
       }
-      if (!modo_disco) return false;
+      // below the threshold the network is still tried first on every request, but a failed request is served from the disk
+      // right away (if there is one): before, those requests got an error and the engine ran those steps with zero rows
+      if (!modo_disco && !disco) return false;
     }
     return disco.leer(ids, out);
   }
