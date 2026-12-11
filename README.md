@@ -28,6 +28,18 @@ pinned allocator: **64 GiB of RAM per server instance**, on every machine that r
                                     cache directly
 ```
 
+**Read path.** The engine gives the client library an address such as
+`unix:/run/service-ple/proxy.sock;SERVER:18460;file:/xfs/ple.safetensors` and each row comes from the first source that has it:
+
+1. the machine's shared cache in `/dev/shm`, read by the engine itself (no request);
+2. the proxy over its Unix socket, which asks the server and, if the server fails, answers from its own local file (`--fichero`);
+3. the server directly, if the proxy itself is down (next entry of the address; the client goes back to the proxy every 30 s);
+4. `file:`, the engine's own local copy (pread), if neither proxy nor server give the rows;
+5. zeros for whatever is still missing, with a warning (`SERVICE_PLE_DEGRADAR=0` fails instead).
+
+The proxy answers a request from its file as soon as the server fails it; after 10 consecutive network failures it stops asking the
+server and tries again every 30 s. Every source must hold the same table (fingerprint checked at connection).
+
 | Component | What it does |
 |---|---|
 | `service-ple-server` | Loads the table once into RAM (1 GiB pages when available) and returns rows over TCP. No GPU, no fp8 hardware: it only copies bytes. An old 64 GB machine is enough. |
@@ -118,7 +130,7 @@ sudo "$(command -v service-ple-install)" server --table /srv/ple/qwen4-ple-bf16.
 vllm serve MODEL_DIR ... --additional-config '{"service_ple": "SERVER_HOST:18460"}'      # vLLM nightly with Qwen4 support
 ```
 
-The gathered table is published: [JRamirez-UAB/Qwen4-35B-A3B-PLE-BF16](https://huggingface.co/datasets/JRamirez-UAB/Qwen4-35B-A3B-PLE-BF16)
+The gathered table is published, with a step-by-step setup (server, proxies, vLLM / Basalt / NInfer settings): [JRamirez-UAB/Qwen4-35B-A3B-PLE-BF16](https://huggingface.co/datasets/JRamirez-UAB/Qwen4-35B-A3B-PLE-BF16)
 (41 GB, checkpoint tensor names, fingerprint `b47716215bcbc001`). Fine-tunes that keep the base table (e.g. ThinkingCap-Qwen4-35B-A3B)
 use the same file, so one table per machine serves all of them:
 ```
