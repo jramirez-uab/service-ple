@@ -115,8 +115,25 @@ Without service-ple, vLLM pins the whole table in the RAM of every server. With 
 ```
 python3 tools/gather_ple_table.py MODEL_DIR /srv/ple/qwen4-ple-bf16.safetensors   # byte copy of the 128 shards into one file
 sudo "$(command -v service-ple-install)" server --table /srv/ple/qwen4-ple-bf16.safetensors --allow "VLLM_HOST"
-vllm serve MODEL_DIR ... --additional-config '{"service_ple": "SERVER_HOST:18460"}'      # vLLM main with Qwen4 support (PR #71659)
+vllm serve MODEL_DIR ... --additional-config '{"service_ple": "SERVER_HOST:18460"}'      # vLLM nightly with Qwen4 support
 ```
+
+The gathered table is published: [JRamirez-UAB/Qwen4-35B-A3B-PLE-BF16](https://huggingface.co/datasets/JRamirez-UAB/Qwen4-35B-A3B-PLE-BF16)
+(41 GB, checkpoint tensor names, fingerprint `b47716215bcbc001`). Fine-tunes that keep the base table (e.g. ThinkingCap-Qwen4-35B-A3B)
+use the same file, so one table per machine serves all of them:
+```
+hf download JRamirez-UAB/Qwen4-35B-A3B-PLE-BF16 --repo-type dataset --local-dir /srv/ple
+```
+
+### Other engines
+
+| Engine | How | Where |
+|---|---|---|
+| vLLM | `service-ple-connector-vllm` plugin, `--additional-config '{"service_ple": "..."}'`; the log must show `tabla PLE remota` | `clients/vllm` |
+| [Basalt](https://github.com/jesdga95/basalt) 0.7.3 | patch adding `--exp ple_service=...,ple_service_lib=...,ple_file=...` | `clients/basalt` |
+| [ninfer-3090](https://github.com/ashalliants/ninfer-3090) | patch adding `NINFER_PLE_SERVICE` / `SERVICE_PLE_LIB` | `clients/ninfer` |
+
+Basalt and NInfer load `libserviceple.so` at run time (C ABI in `lib/serviceple.h`), so neither build depends on service-ple.
 
 The gatherer streams (no torch, no RAM beyond a buffer) and refuses mixed shard dtypes. The server needs the table size in free RAM
 (42 GB for the 35B-A3B). The plugin skips the table at load (a 1-row placeholder), checks the server's fingerprint, and asks for the
@@ -139,7 +156,9 @@ Built and tested (`tests/run.sh`, no warnings) on Ubuntu 22.04 (GCC 11.4), Ubunt
 ## Status
 
 **Experimental.** Tested with Qwen3.8 / Swift Flash-Next in vLLM 0.31 (EXL3 checkpoints, TP 1/2 + EP, RTX 3090, L40S, RTX PRO 6000) and
-Qwen4-35B-A3B in vLLM main (BF16 and GPTQ W4A16 checkpoints, L40S, RTX PRO 6000; central server); mode 2.1 (proxy on XFS) serves one production engine.
+Qwen4-35B-A3B and ThinkingCap-Qwen4-35B-A3B in vLLM nightly (BF16, GPTQ W4A16 and EXL3 checkpoints, L40S, A40, RTX PRO 6000), Basalt
+(0.7.3, NVFP4 and EXL3 packs; with a proxy in front of a central server, one production engine since 2026-12-08) and ninfer-3090 (A40);
+mode 2.1 (proxy on XFS) serves one production engine.
 Tables: fp8 e4m3 shards with one bf16 scale (Flash-Next), or bf16 shards without a scale (Qwen4 checkpoints, which keep the PLE
 shards inside the model files: gather them into one safetensors file for the server). Mixed shard dtypes are rejected.
 Code comments and the measurement reports in `docs/` are mostly in Spanish.

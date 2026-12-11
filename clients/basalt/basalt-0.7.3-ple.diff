@@ -1,0 +1,597 @@
+diff --git a/docs/configuration/diagnostics.md b/docs/configuration/diagnostics.md
+index 5d13b76..99b13c2 100644
+--- a/docs/configuration/diagnostics.md
++++ b/docs/configuration/diagnostics.md
+@@ -119,6 +119,7 @@ other slots' work and must not be summed across slots.
+ - `concur9_logit_hash=1`: print a hash of each accepted row's head logits on stderr.
+ - `spec_log=1`: with `--draft-log`, also write each row's target distribution.
+ - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.
++- `ple_service=ADDRESS` (Qwen4-35B-A3B): read the n-gram rows from a service-ple agent (`unix:SOCKET`, `host:port`, or both as `unix:SOCKET;host:port`); it must serve the pack's table in BF16 with the same rows. Rows the service cannot give come from the pack's own table, with an error line at most every 10 s. `ple_service_lib=FILE` names the client library (default `libserviceple.so` on the loader's search path).
+ 
+ ## `basalt-plan`
+ 
+diff --git a/include/basalt/core/diag.hpp b/include/basalt/core/diag.hpp
+index a2adadf..15c0571 100644
+--- a/include/basalt/core/diag.hpp
++++ b/include/basalt/core/diag.hpp
+@@ -20,6 +20,9 @@ struct Diag {
+     bool zero_doorbell = false;   ///< --force-zero-doorbell: every window on the zero-doorbell graph (a scheduling test)
+     bool main_card_bits = false;   ///< --diag-main-card-bits: a stage on another card computes the main card's bits (its cuBLAS algorithms, the SM count its kernels plan by): the bitwise A/B of a peer or a split against one card
+     std::map<std::string, double> exp;   ///< --exp NAME=V: short-lived experiment gates, removed when they resolve
++    std::string exp_ple_service;       ///< --exp ple_service=ADDRESS: n-gram rows from a service-ple agent, the pack's table as the last resort
++    std::string exp_ple_file;          ///< --exp ple_file=PATH: the n-gram table from a BF16 safetensors file, not the pack
++    std::string exp_ple_service_lib;   ///< --exp ple_service_lib=FILE: the libserviceple client library (default libserviceple.so)
+     std::string exp_case;   ///< --exp <name>=PATH: path argument for an experiment gate
+ };
+ 
+diff --git a/include/basalt/models/qwen4exp/kernels/ngram.hpp b/include/basalt/models/qwen4exp/kernels/ngram.hpp
+index e239212..1432f87 100644
+--- a/include/basalt/models/qwen4exp/kernels/ngram.hpp
++++ b/include/basalt/models/qwen4exp/kernels/ngram.hpp
+@@ -181,6 +181,11 @@ struct PleHostView {
+     const float* mul1_by_sum = nullptr; ///< EXL3: 1021 values
+ };
+ 
++/// --exp ple_file: registers PATH, a safetensors file holding the n-gram table as BF16 shards
++/// (`...ngram_embedding.shard_K.weight`, [rows, width], contiguous in shard order), as a GGUF view with one
++/// `per_layer_token_embd.weight` tensor, so PleTable::open(PATH) reads it in place. Empty string on success.
++std::string register_safetensors_ple(const std::string& path);
++
+ class PleTable {
+ public:
+     PleTable();
+@@ -260,6 +265,9 @@ public:
+     bool host_view(PleHostView& v) const;
+ 
+ private:
++    /// The pack's own table (mapping or SSD reader), without asking service-ple: its last resort.
++    bool gather_rows_pack(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
++    void read_row_pack(uint32_t row, float* out160) const;
+     struct Impl;
+     Impl* impl_ = nullptr;
+ };
+diff --git a/src/models/qwen4exp/flags.cpp b/src/models/qwen4exp/flags.cpp
+index 37f97e1..064693d 100644
+--- a/src/models/qwen4exp/flags.cpp
++++ b/src/models/qwen4exp/flags.cpp
+@@ -154,8 +154,12 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
+             at = end + 1;
+             const size_t eq = kv.find('=');
+             if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
+-            if (kv.substr(0, eq) == "dmtp_case") basalt::core::diagnostics().exp_case = kv.substr(eq + 1);   // a path, not a number
+-            else basalt::core::diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
++            const std::string k = kv.substr(0, eq);
++            if (k == "dmtp_case") basalt::core::diagnostics().exp_case = kv.substr(eq + 1);   // a path, not a number
++            else if (k == "ple_service") basalt::core::diagnostics().exp_ple_service = kv.substr(eq + 1);
++            else if (k == "ple_file") basalt::core::diagnostics().exp_ple_file = kv.substr(eq + 1);
++            else if (k == "ple_service_lib") basalt::core::diagnostics().exp_ple_service_lib = kv.substr(eq + 1);
++            else basalt::core::diagnostics().exp[k] = std::atof(kv.c_str() + eq + 1);
+         }
+     }
+     else return false;
+diff --git a/src/models/qwen4exp/kernels/ngram.cpp b/src/models/qwen4exp/kernels/ngram.cpp
+index 7715074..2cddb05 100644
+--- a/src/models/qwen4exp/kernels/ngram.cpp
++++ b/src/models/qwen4exp/kernels/ngram.cpp
+@@ -1,6 +1,10 @@
+ // src/models/qwen4exp/kernels/ngram.cpp - the PLE n-gram hash and the IQ4_NL table read.
+ //
+ // See include/basalt/models/qwen4exp/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
++#include <cstdio>
++#include <map>
++#include <memory>
++#include <regex>
+ #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+ #include "basalt/artifact/gguf_reader.hpp"
+ #include "basalt/artifact/dequant.hpp"
+@@ -25,8 +29,13 @@
+ #include <memory>
+ #include <thread>
+ #include <vector>
++#include <chrono>
++#include <string>
+ #include <stdexcept>
+ #include "basalt/log.hpp"
++#include "basalt/core/diag.hpp"
++#include "basalt/platform/dynlib.hpp"
++#include "basalt/platform/process.hpp"
+ 
+ 
+ namespace basalt::kernels {
+@@ -163,6 +172,138 @@ void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, floa
+ }
+ 
+ // ---------------------------------------------------------------------------------------------------
++// service-ple: the table's rows from a service-ple agent instead of the pack (`--exp ple_service=ADDRESS`, an address as
++// libserviceple takes it, such as "unix:/run/service-ple/agent.sock;host:18460"). The client library is loaded at run time
++// (`--exp ple_service_lib=FILE`, default libserviceple.so on the loader's search path), so the build does not depend on it.
++// The service serves BF16 rows in the order of the pack's table. The pack's table stays open as the last resort: rows the
++// service cannot give come from the pack, with an error line at most every 10 s. Switching between the agent's network and
++// its local file is the agent's own; here a read gives the rows or it does not.
++struct SpleClient {
++    using OpenFn = void* (*)(const char*, char*, int);
++    using InfoFn = int (*)(void*, uint64_t*, uint32_t*, uint16_t*, uint64_t*);
++    using RowsFn = int (*)(void*, const int64_t*, uint64_t, int64_t, int64_t, uint8_t*, char*, int);
++    using CloseFn = void (*)(void*);
++    basalt::platform::DynLib lib;
++    void* h = nullptr;
++    OpenFn abrir = nullptr;
++    InfoFn info = nullptr;
++    RowsFn filas = nullptr;
++    CloseFn cerrar = nullptr;
++    std::string address;
++    uint64_t n_rows = 0;
++    int hd = 0;
++    float scale = 1.0f;
++    std::mutex open_mu;
++    std::chrono::steady_clock::time_point next_open{};
++    std::atomic<uint64_t> rows_service{0}, rows_pack{0}, failures{0};
++    std::atomic<int64_t> last_alarm_ms{0};
++
++    bool enabled() const { return !address.empty(); }
++
++    void alarm(const char* what, const std::string& why) {
++        ++failures;
++        const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
++                                std::chrono::steady_clock::now().time_since_epoch()).count();
++        int64_t last = last_alarm_ms.load();
++        if (now - last >= 10000 && last_alarm_ms.compare_exchange_strong(last, now))
++            basalt::log::warn("service-ple", "%s (%s); rows from the pack's own table (%llu so far, %llu failures)",
++                               what, why.c_str(), (unsigned long long) rows_pack.load(), (unsigned long long) failures.load());
++    }
++
++    // Connects, or reconnects after a failed open at most every 30 s; the service's table must have the pack's rows and width.
++    bool connect() {
++        if (h != nullptr) return true;
++        std::lock_guard<std::mutex> lk(open_mu);
++        if (h != nullptr) return true;
++        const auto now = std::chrono::steady_clock::now();
++        if (now < next_open) return false;
++        next_open = now + std::chrono::seconds(30);
++        char err[256] = {};
++        void* c = abrir(address.c_str(), err, (int) sizeof err);
++        if (c == nullptr) { alarm("cannot connect to service-ple", err); return false; }
++        uint64_t rows = 0, fp = 0;
++        uint32_t row_bytes = 0;
++        uint16_t sc = 0;
++        info(c, &rows, &row_bytes, &sc, &fp);
++        if (rows != n_rows || row_bytes != (uint32_t) hd * 2) {
++            char buf[200];
++            std::snprintf(buf, sizeof buf, "service table %llu rows x %u B, pack table %llu rows x %d BF16 values",
++                          (unsigned long long) rows, row_bytes, (unsigned long long) n_rows, hd);
++            cerrar(c);
++            address.clear();   // another table: off for the rest of the run
++            basalt::log::warn("service-ple", "service-ple off: %s; the pack's own table is used", buf);
++            return false;
++        }
++        if (sc != 0 && sc != 0x3f80) {
++            const uint32_t w = (uint32_t) sc << 16;
++            std::memcpy(&scale, &w, 4);
++        }
++        basalt::log::info("service-ple", "connected to %s: %llu rows x %d BF16, fingerprint %016llx, scale %g", address.c_str(),
++                          (unsigned long long) rows, hd, (unsigned long long) fp, (double) scale);
++        h = c;
++        return true;
++    }
++
++    bool open(uint64_t rows, int head_dim) {
++        const basalt::core::Diag& d = basalt::core::diagnostics();
++        if (d.exp_ple_service.empty()) return false;
++        const std::string file = d.exp_ple_service_lib.empty() ? std::string("libserviceple.so") : d.exp_ple_service_lib;
++        const size_t slash = file.find_last_of("/\\");
++        lib = slash == std::string::npos ? basalt::platform::DynLib::open_app(file)
++                                         : basalt::platform::DynLib::open_app(file.substr(slash + 1), file.substr(0, slash));
++        if (!lib) {
++            basalt::log::warn("service-ple", "%s does not load; the pack's own table is used", file.c_str());
++            return false;
++        }
++        abrir = lib.sym<OpenFn>("sple_abrir");
++        info = lib.sym<InfoFn>("sple_info");
++        filas = lib.sym<RowsFn>("sple_filas");
++        cerrar = lib.sym<CloseFn>("sple_cerrar");
++        if (!abrir || !info || !filas || !cerrar) {
++            basalt::log::warn("service-ple", "%s lacks the sple_* functions; the pack's own table is used", lib.path().c_str());
++            lib.reset();
++            return false;
++        }
++        // a failed read must come back as a failure, not as zero rows, so the pack's table can answer it
++        basalt::platform::set_env("SERVICE_PLE_DEGRADAR", "0");
++        address = d.exp_ple_service;
++        n_rows = rows;
++        hd = head_dim;
++        basalt::log::info("service-ple", "n-gram rows from %s, the pack's table as the last resort", address.c_str());
++        connect();
++        return enabled();
++    }
++
++    // rows[n] -> out[n * hd] floats; false when the service cannot give them (the caller reads the pack)
++    bool read(const uint32_t* rows, size_t n, float* out) {
++        if (!enabled() || !connect()) return false;
++        std::vector<int64_t> ids(rows, rows + n);
++        std::vector<uint8_t> raw(n * (size_t) hd * 2);
++        char err[256] = {};
++        if (filas(h, ids.data(), n, 0, (int64_t) n_rows, raw.data(), err, (int) sizeof err) != 0) {
++            alarm("service-ple gave no rows", err);
++            return false;
++        }
++        for (size_t i = 0; i < n * (size_t) hd; ++i) {
++            uint16_t u;
++            std::memcpy(&u, raw.data() + 2 * i, 2);
++            const uint32_t w = (uint32_t) u << 16;
++            float f;
++            std::memcpy(&f, &w, 4);
++            out[i] = f * scale;
++        }
++        rows_service += n;
++        return true;
++    }
++
++    void close() {
++        if (h != nullptr && cerrar != nullptr) cerrar(h);
++        h = nullptr;
++        address.clear();
++        lib.reset();
++    }
++};
++
+ enum class PleFormat { IQ4_NL, Q5_0, Q5_1, Q8_0, BF16, EXL3 };
+ 
+ struct PleTable::Impl {
+@@ -176,12 +317,14 @@ struct PleTable::Impl {
+     PleIo mode = PleIo::Mmap;
+     basalt::ngram::PleReader reader;
+     basalt::core::RamTable ram;   // --ple-io ram: the table whole in memory
++    SpleClient svc;   // service-ple first with --exp ple_service; the reader or mapping above is the last resort
+     // `ring_mu` guards the single-token slot (ticket, pending, rows) and the prefetch ring (n_prefetch,
+     // prefetch_tickets, prefetch_keys). It is held only to read or change those fields, never across a reader
+     // wait or an SSD read. The ring and the slot belong to the decode path; the prompt path uses `gather_rows`.
+     std::mutex ring_mu;
+     basalt::ngram::PleReader::Ticket ticket;
+     bool pending = false;
++    bool svc_issued = false;   // the pending token was issued in service mode: no reader ticket
+     bool locked = false;
+     uint32_t rows[PLE_N_HEADS] = {};
+     uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
+@@ -245,6 +388,68 @@ struct PleTable::Impl {
+ PleTable::PleTable() : impl_(new Impl) {}
+ PleTable::~PleTable() { close(); delete impl_; }
+ 
++std::string register_safetensors_ple(const std::string& path) {
++    FILE* f = std::fopen(path.c_str(), "rb");
++    if (f == nullptr) return path + ": cannot open";
++    uint64_t n = 0;
++    std::string head;
++    const bool ok = std::fread(&n, 8, 1, f) == 1 && n > 2 && n < (64u << 20);
++    if (ok) {
++        head.resize(n);
++        if (std::fread(head.data(), 1, n, f) != n) head.clear();
++    }
++    std::fseek(f, 0, SEEK_END);
++    const uint64_t size = (uint64_t) std::ftell(f);
++    std::fclose(f);
++    if (head.empty()) return path + ": not a safetensors file";
++    // entries: "NAME":{"dtype":"BF16","shape":[R,W],"data_offsets":[B,E]}
++    struct Shard { uint64_t rows, width, begin, end; };
++    std::map<int, Shard> shards;
++    const std::regex re(R"re("[^"]*ngram_embedding\.shard_(\d+)\.weight"\s*:\s*\{([^}]*)\})re");
++    const std::regex dt(R"re("dtype"\s*:\s*"([A-Z0-9]+)")re");
++    const std::regex sh(R"re("shape"\s*:\s*\[\s*(\d+)\s*,\s*(\d+)\s*\])re");
++    const std::regex of(R"re("data_offsets"\s*:\s*\[\s*(\d+)\s*,\s*(\d+)\s*\])re");
++    for (std::sregex_iterator it(head.begin(), head.end(), re), end; it != end; ++it) {
++        const std::string body = (*it)[2];
++        std::smatch m1, m2, m3;
++        if (!std::regex_search(body, m1, dt) || !std::regex_search(body, m2, sh) || !std::regex_search(body, m3, of))
++            return path + ": shard " + (*it)[1].str() + " lacks dtype, shape or data_offsets";
++        if (m1[1] != "BF16") return path + ": shard " + (*it)[1].str() + " is " + m1[1].str() + ", not BF16";
++        shards[std::stoi((*it)[1])] = {std::stoull(m2[1]), std::stoull(m2[2]), std::stoull(m3[1]), std::stoull(m3[2])};
++    }
++    if (shards.empty()) return path + ": no ngram_embedding.shard_K.weight tensors";
++    uint64_t at = shards.begin()->second.begin, rows = 0;
++    const uint64_t width = shards.begin()->second.width;
++    int want = 0;
++    for (const auto& [k, s] : shards) {
++        if (k != want++) return path + ": the shards are not numbered 0..N-1";
++        if (s.width != width || s.begin != at || s.end - s.begin != s.rows * s.width * 2)
++            return path + ": shard " + std::to_string(k) + " is not contiguous with the one before or has another width";
++        at = s.end;
++        rows += s.rows;
++    }
++    const uint64_t data_start = 8 + n;
++    if (data_start + at > size) return path + ": the table runs past the end of the file";
++    auto view = std::make_shared<VirtualGguf>();
++    TensorInfo t;
++    t.name = "per_layer_token_embd.weight";
++    t.shape = {width, rows};
++    t.type = 30;   // BF16
++    t.offset = data_start + shards.begin()->second.begin;
++    view->tensors.push_back(t);
++    // the header as a second tensor: the table does not fill the file alone, so open() checks it fits from its offset
++    TensorInfo h;
++    h.name = "safetensors.header";
++    h.shape = {data_start};
++    h.type = 24;   // I8
++    h.offset = 0;
++    view->tensors.push_back(h);
++    gguf_register_virtual(path, std::move(view));
++    basalt::log::info("ple", "n-gram table from %s: %llu rows x %llu BF16 (%zu shards)", path.c_str(),
++                      (unsigned long long) rows, (unsigned long long) width, shards.size());
++    return {};
++}
++
+ bool PleTable::open(const std::string& gguf_path, std::string& err) {
+     return open(gguf_path, err, PleIoOptions{});
+ }
+@@ -385,6 +590,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
+         impl_->locked = impl_->ram.held();
+     }
+     impl_->mode = io.mode;
++    impl_->svc.open(impl_->n_rows, impl_->hd);
+     return true;
+ }
+ 
+@@ -403,6 +609,7 @@ void PleTable::wait_prefetches() {
+ }
+ 
+ void PleTable::prefetch_rows(const uint32_t* rows16) {
++    if (impl_->svc.enabled()) return;   // the service is asked at collect time
+     if (impl_->mode != PleIo::Direct) {
+         if (!impl_->locked && impl_->ram.data() == nullptr)
+             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
+@@ -424,6 +631,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
+ }
+ 
+ void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
++    if (impl_->svc.enabled()) return;
+     if (impl_->mode != PleIo::Direct) {
+         if (!impl_->locked && impl_->ram.data() == nullptr)
+             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows, n_tokens * PLE_N_HEADS);
+@@ -441,6 +649,7 @@ void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
+ 
+ void PleTable::close() {
+     wait_prefetches();
++    impl_->svc.close();
+     impl_->reader.close();
+     impl_->ram.close();
+     impl_->pending = false;
+@@ -469,6 +678,7 @@ const char* PleTable::format() const {
+ PleIo PleTable::mode() const { return impl_->mode; }
+ 
+ bool PleTable::host_view(PleHostView& v) const {
++    if (impl_->svc.enabled()) return false;   // rows come from service-ple: no device gather of the pack
+     if (impl_->mode != PleIo::Mmap || impl_->data == nullptr) return false;
+     if (impl_->fmt != PleFormat::IQ4_NL && impl_->fmt != PleFormat::EXL3 && impl_->fmt != PleFormat::Q8_0) return false;
+     static const Mul1BySum cb;
+@@ -488,6 +698,14 @@ int PleTable::head_dim() const { return impl_->hd; }
+ uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
+ 
+ void PleTable::read_row(uint32_t row, float* out160) const {
++    if (impl_->svc.enabled()) {
++        if (impl_->svc.read(&row, 1, out160)) return;
++        ++impl_->svc.rows_pack;
++    }
++    read_row_pack(row, out160);
++}
++
++void PleTable::read_row_pack(uint32_t row, float* out160) const {
+     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
+         uint8_t raw[PLE_ROW_BYTES_MAX];
+         std::string err;
+@@ -512,6 +730,13 @@ bool PleTable::issue(const uint32_t* rows16) {
+     wait_prefetches();
+     {
+         std::lock_guard<std::mutex> lk(impl_->ring_mu);
++        if (impl_->svc.enabled()) {
++            if (impl_->pending) return false;
++            std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
++            impl_->pending = true;
++            impl_->svc_issued = true;
++            return true;
++        }
+         if (impl_->mode == PleIo::Direct) {
+             if (impl_->pending) return false;              // one token in flight per table
+             std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
+@@ -529,11 +754,19 @@ bool PleTable::issue(const uint32_t* rows16) {
+ 
+ bool PleTable::collect(float* out2560, std::string& err) {
+     basalt::ngram::PleReader::Ticket t;
++    bool svc = false;
+     {
+         std::lock_guard<std::mutex> lk(impl_->ring_mu);
+         if (!impl_->pending) { err = "PleTable::collect without issue"; return false; }
+         impl_->pending = false;
+         t = impl_->ticket;
++        svc = impl_->svc_issued;
++        impl_->svc_issued = false;
++    }
++    if (svc) {
++        if (impl_->svc.read(impl_->rows, PLE_N_HEADS, out2560)) return true;
++        impl_->svc.rows_pack += PLE_N_HEADS;
++        return gather_rows_pack(impl_->rows, 1, out2560, err);
+     }
+     if (impl_->mode == PleIo::Direct) {
+         if (!impl_->reader.collect(t, err)) return false;
+@@ -542,7 +775,7 @@ bool PleTable::collect(float* out2560, std::string& err) {
+         impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
+         return true;
+     }
+-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * impl_->hd);
++    for (int h = 0; h < PLE_N_HEADS; ++h) read_row_pack(impl_->rows[h], out2560 + (size_t) h * impl_->hd);
+     return true;
+ }
+ 
+@@ -631,6 +864,14 @@ void ple_gather_set_capture_delay_us(double us) { GatherPool::capture_delay_us.s
+ #endif
+ 
+ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
++    if (impl_->svc.enabled()) {
++        if (impl_->svc.read(rows, n_tokens * (size_t) PLE_N_HEADS, out)) return true;
++        impl_->svc.rows_pack += n_tokens * (size_t) PLE_N_HEADS;
++    }
++    return gather_rows_pack(rows, n_tokens, out, err);
++}
++
++bool PleTable::gather_rows_pack(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+     if (impl_->mode == PleIo::Direct) {
+         // own ticket and own buffer: nothing here touches the decode path's ring or single-token slot
+@@ -662,14 +903,14 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
+             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows + i0, k);
+         for (size_t j = 0; j < k; ++j) {
+             const size_t i = i0 + j;
+-            read_row(rows[i], out + i * impl_->hd);
++            read_row_pack(rows[i], out + i * impl_->hd);
+         }
+     }
+     return true;
+ }
+ 
+ bool PleTable::warm_rows(const uint32_t* rows, size_t n_tokens, std::string& err) {
+-    if (impl_->mode != PleIo::Direct) return true;
++    if (impl_->svc.enabled() || impl_->mode != PleIo::Direct) return true;
+     std::vector<uint8_t> raw(n_tokens * (size_t) PLE_N_HEADS * impl_->rb);
+     return impl_->reader.collect(impl_->reader.issue(rows, n_tokens * (size_t) PLE_N_HEADS, raw.data()), err);
+ }
+@@ -716,6 +957,13 @@ void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_del
+ void PleTable::rearm_keepalive() { impl_->reader.rearm_keepalive(); }
+ 
+ std::string PleTable::io_report() const {
++    if (impl_->svc.enabled() || impl_->svc.rows_pack > 0) {
++        char b[200];
++        std::snprintf(b, sizeof b, "ple service-ple: %llu rows from the service, %llu from the pack (last resort), %llu failures",
++                      (unsigned long long) impl_->svc.rows_service.load(), (unsigned long long) impl_->svc.rows_pack.load(),
++                      (unsigned long long) impl_->svc.failures.load());
++        return b;
++    }
+     if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return {};
+     const basalt::ngram::ReaderStats s = impl_->reader.snapshot();
+     char buf[400];
+@@ -733,6 +981,14 @@ std::string PleTable::io_report() const {
+ }
+ 
+ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
++    if (impl_->svc.enabled()) {
++        if (impl_->svc.read(rows16, PLE_N_HEADS, out2560)) return;
++        impl_->svc.rows_pack += PLE_N_HEADS;
++        std::string err;
++        if (!const_cast<PleTable*>(this)->gather_rows_pack(rows16, 1, out2560, err))
++            std::memset(out2560, 0, (size_t) PLE_N_HEADS * impl_->hd * sizeof(float));
++        return;
++    }
+     if (impl_->mode == PleIo::Direct) {
+         // `gather` stays const for its existing callers; the reader's state is the table's I/O state.
+         PleTable* self = const_cast<PleTable*>(this);
+@@ -758,7 +1014,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
+     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
+     if (!impl_->locked)
+         basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
+-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * impl_->hd);
++    for (int h = 0; h < PLE_N_HEADS; ++h) read_row_pack(rows16[h], out2560 + (size_t) h * impl_->hd);
+ }
+ 
+ }  // namespace basalt::kernels
+diff --git a/src/models/qwen4exp/load/engine_run.cpp b/src/models/qwen4exp/load/engine_run.cpp
+index eeaa837..856a4b3 100644
+--- a/src/models/qwen4exp/load/engine_run.cpp
++++ b/src/models/qwen4exp/load/engine_run.cpp
+@@ -272,7 +272,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
+         // the source tensors hold the PLE table (a pack without per-layer embeddings has neither it nor the layer's weights)
+         try {
+             const basalt::GgufModel model(o.native_shards);
+-            if (model.find("per_layer_token_embd.weight") == nullptr && model.find("blk.1.ple_key.weight") != nullptr) {
++            if (model.find("per_layer_token_embd.weight") == nullptr && model.find("blk.1.ple_key.weight") != nullptr
++                && basalt::core::diagnostics().exp_ple_file.empty()) {
+                 basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", o.model.c_str());
+                 return 2;
+             }
+diff --git a/src/models/qwen4exp/load/vision.cpp b/src/models/qwen4exp/load/vision.cpp
+index 825385a..c9bdfaf 100644
+--- a/src/models/qwen4exp/load/vision.cpp
++++ b/src/models/qwen4exp/load/vision.cpp
+@@ -1,6 +1,7 @@
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "basalt/models/qwen4exp/vision_geometry.hpp"
+ #include "context.hpp"
++#include "basalt/core/diag.hpp"
+ 
+ namespace basalt::models::qwen4exp::generate {
+ 
+@@ -55,7 +56,14 @@ int vision(Context& context) {
+             pio.keepalive_window_s = 60.0;
+             if (pio.mode != basalt::kernels::PleIo::Direct) pio.keepalive_ms = 0;
+         }
+-        if (!ple_table.open(o.model, err, pio)) {
++        std::string ple_path = o.model;
++        if (const std::string& pf = basalt::core::diagnostics().exp_ple_file; !pf.empty()) {
++            // --exp ple_file: the table from the BF16 safetensors file (the one service-ple serves), not the pack
++            const std::string why = basalt::kernels::register_safetensors_ple(pf);
++            if (!why.empty()) return fatal_start_error(why);
++            ple_path = pf;
++        }
++        if (!ple_table.open(ple_path, err, pio)) {
+             return fatal_start_error(err);
+         }
+         // a token's sixteen rows are one hidden-wide vector: the table's row width is the model's (n_embd / 16)
+diff --git a/tools/convert/convert.py b/tools/convert/convert.py
+index 02299f8..77595ac 100644
+--- a/tools/convert/convert.py
++++ b/tools/convert/convert.py
+@@ -1393,7 +1393,9 @@ def from_checkpoint(a) -> None:
+         # a Qwen4-MoE config may have no per-layer embeddings, or several layers with one n-gram table each
+         ple_layers = sorted({int(m.group(1)) for k in ck.t for m in [re.match(r"model\.language_model\.layers\.(\d+)\.ple\.key_proj\.weight$", k)] if m})
+         ple_dim = S.PLE_DIM if base is not None else Q4.Spec.from_text_config(ck.text).ple_head_dim
+-        ples = [C.ple_table(ck, ple_dim, quant=a.ple_q or "q8_0", layer=l if len(ple_layers) > 1 else None) for l in ple_layers]
++        # --ple-q none: no table in the pack; the engine reads it from the checkpoint's BF16 file (--exp ple_file)
++        ples = [] if a.ple_q == "none" else \
++            [C.ple_table(ck, ple_dim, quant=a.ple_q or "q8_0", layer=l if len(ple_layers) > 1 else None) for l in ple_layers]
+         if len(ples) > 1 and base is not None:
+             die("a BASE has one n-gram table")
+         kv = C.model_kv(ck, 18 if q6k else 7, a.name)
+@@ -1678,7 +1680,7 @@ def from_exl3(a) -> None:
+     if (kv.get(arch + ".embedding_length"), kv.get(arch + ".expert_feed_forward_length")) != (experts.h, experts.ff):
+         die(f"{src}'s experts are not {experts.h} x {experts.ff}")
+     base_tensors = base_meta.get("tensors", {})
+-    if E.NGRAM_NAME not in base_tensors:
++    if E.NGRAM_NAME not in base_tensors and not a.ngram_from_base:
+         die(f"{src} has no {E.NGRAM_NAME}")
+     try:
+         E.check_config(ck, kv)           # BASE's metadata (experts per token, RoPE, ...) is what the pack will run with
+@@ -1700,7 +1702,10 @@ def from_exl3(a) -> None:
+             ngram = E.NgramTable(ck.dir / E.NGRAM_FILE, kv, int(base_tensors[E.NGRAM_NAME]["shape"][1]))
+         except S.ConvertError as e:
+             die(str(e))
+-    print(E.ngram_source(ngram, ck.dir, src.name, base_tensors[E.NGRAM_NAME]["type"], a.ngram_from_base), flush=True)
++    if E.NGRAM_NAME in base_tensors:
++        print(E.ngram_source(ngram, ck.dir, src.name, base_tensors[E.NGRAM_NAME]["type"], a.ngram_from_base), flush=True)
++    else:
++        print(f"n-gram table: none ({src.name} has none; the engine reads it with --exp ple_file or ple_service)", flush=True)
+     mtp_lost = mtp_lost_matrices(base, base_meta)
+     if mtp_lost:
+         print(mtp_lost_note(src.name), flush=True)
+@@ -1784,7 +1789,8 @@ def from_exl3(a) -> None:
+                           "rounded_to_bf16": {"tensors": len(dense_src.rounded), "values": sum(dense_src.rounded.values())},
+                           "transforms": {k: C.METHODS[k] for k in sorted({t.how for t in dense_src.tensors.values()})}},
+                 "n_gram_table": (f"{E.NGRAM_FILE}'s rows byte for byte ({ngram.k} bits per value) and head_bias"
+-                                 if ngram is not None else f"{src.name}'s {base_tensors[E.NGRAM_NAME]['type']} table"),
++                                 if ngram is not None else (f"{src.name}'s {base_tensors[E.NGRAM_NAME]['type']} table"
++                                 if E.NGRAM_NAME in base_tensors else "none (read with --exp ple_file or ple_service)")),
+                 "sections_from": {"path": src.name, "size": src.stat().st_size,
+                                   "fingerprint_sha256_first_last_64mib_and_size": fingerprint(src),
+                                   "copied": copied + ["gguf_kv"]}}
+@@ -1958,7 +1964,7 @@ def main():
+                          "tensors' bytes and every other section is copied byte for byte")
+     ap.add_argument("--dense-i8-scale", choices=("fp32", "fp16"), default="fp32",
+                     help="with --dense-i8: the scales' type (default fp32); the codes are rounded against the stored scale")
+-    ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"),
++    ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0", "none"),
+                     help="the PLE n-gram table's rows: iq4_nl (90 B/row, what the engine calls the model's own format "
+                          "and 24 GiB smaller) or q8_0 (170 B/row, the default; the FP8 source is re-rounded either way); "
+                          "with --splice PACK, --checkpoint DIR and --out: PACK with its table rounded again from DIR")
+@@ -2030,6 +2036,8 @@ def main():
+             ap.error("--splice with --experts-mxfp8 takes --checkpoint and --out")
+         splice_experts_mxfp8(a)
+         return
++    if a.splice and a.ple_q == "none":
++        ap.error("--ple-q none is for a new pack (the engine then reads the table with --exp ple_file)")
+     if a.splice and a.ple_q:
+         if a.head_i8 or a.drafter or a.hc_fp8 or a.dense_i8 or a.one_copy or not a.checkpoint or not a.out or a.into \
+                 or a.undo_dir or a.roll_back or a.dspark or a.dfly or a.gguf or a.sections_from:
